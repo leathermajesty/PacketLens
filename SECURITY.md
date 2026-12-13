@@ -9,12 +9,14 @@ that triggers the problem **only if it's synthetic** or you have the right to sh
 ## Privacy model of the analyzer
 
 - Captures are read and analysed **in the browser** (in a Web Worker). There is no upload,
-  no server-side processing, no telemetry and no third-party script.
+  no server-side processing and no telemetry. The one third-party library (3d-force-graph,
+  MIT, for the 3D view) is vendored in `app/vendor/` with its version, licence and SHA-256
+  recorded, and is loaded from the same origin only when 3D is used.
 - The page's Content-Security-Policy sets `connect-src 'self'`, so the page can't make
   requests to other origins.
 - The capture file is only read. The analysis lives in memory and is gone when the tab is
-  closed or another file is opened. The only thing stored is the settings (local subnets,
-  limits, theme), in `localStorage`. *Settings → Clear all local data* removes them.
+  closed or another file is opened. The only things stored are the settings (local subnets,
+  limits, theme) and the 2D/3D choice, in `localStorage`. *Settings → Clear all local data* removes them.
 - The SHA-256 of the file is computed while reading, so findings can be tied to an exact file.
 
 ## Captures are untrusted input
@@ -40,7 +42,7 @@ Packet contents are attacker-controlled. The engine is written on that assumptio
   `X-Auth-Token` headers are recorded as *present*. Their values aren't stored in the
   analysis, shown in the details tree or used in filters.
 - The **hex dump** shows the raw bytes of the packet you open, as Wireshark does, so a
-  plaintext secret in a packet is visible there. Planned reports and exports (Phase 11) will
+  plaintext secret in a packet is visible there. Planned reports and exports will
   not include packet bytes or plaintext credentials.
 - TLS is never decrypted. A PCAPNG Decryption Secrets Block is counted and reported, not used.
 
@@ -52,7 +54,12 @@ Packet contents are attacker-controlled. The engine is written on that assumptio
 - `localStorage` settings are readable by anything served from the same origin. Host the
   analyzer on an origin of its own.
 
-## Live mode (`packetlens/`)
+- The CSP is unchanged by the 3D view: no `unsafe-eval` (the library's code-generating layout
+  engine is never selected) and no `unsafe-inline` styles (its injected stylesheet is blocked,
+  which the browser console reports; the rules it needs are in `app.css`). Decoded strings reach
+  the graph only as canvas text or `textContent`; the library's HTML tooltips are disabled.
+
+## Live mode (`legacy/`)
 
 The live dashboard captures on your own interface, listens on 127.0.0.1 only, and actively
 sends ARP requests for discovery and check-ins (use `--no-scan --checkin 0` to stay

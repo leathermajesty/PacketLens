@@ -29,7 +29,7 @@ app/js/ui/     views: dom helpers, packets (virtual table + details), topology, 
 app/js/worker.js  worker message protocol (ARCHITECTURE.md §6)
 tests/js/      node --test suites;  tests/fixtures/  generated captures + scapy expectations
 tools/         make_fixtures.py, crosscheck_tcpdump.mjs, bench.mjs
-packetlens/    the original Python live mode (tests in tests/*.py)
+legacy/        the archived Python live mode (tests in legacy/tests)
 ```
 
 ## Before sending a change
@@ -37,7 +37,7 @@ packetlens/    the original Python live mode (tests in tests/*.py)
 ```bash
 node --test 'tests/js/*.test.mjs'                      # analyzer tests
 node tools/crosscheck_tcpdump.mjs tests/fixtures/protocols.pcap samples/demo.pcap
-.venv/bin/python -m unittest discover -s tests         # live-mode tests
+(cd legacy && ../.venv/bin/python -m unittest discover -s tests)   # live-mode tests
 ```
 
 To add a protocol:

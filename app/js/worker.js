@@ -3,8 +3,20 @@
 
 import { analyzeBlob, filterIndices, packetRows, packetDetail } from "./core/pipeline.js";
 import { FilterError } from "./core/filter.js";
+import { graphMapping, buildGraph, searchGraph, groupMembers, srcNode, dstNode } from "./core/graph.js";
 
-let state = null;      // {file, an, comments, filtered: Int32Array|null}
+let state = null;      // {file, an, comments, filtered: Int32Array|null, mapKey}
+
+// The graph mapping (which units are drawn individually) depends only on limits + expanded
+// groups; rebuild it only when those change, so node ids stay stable across graph queries.
+function mappingFor(limits = {}, expanded = {}, pinned = []) {
+  const key = JSON.stringify([limits, expanded, pinned]);
+  if (state.mapKey !== key || !state.an.graphMap) {
+    state.an.graphMap = graphMapping(state.an, { limits, expanded, pinned });
+    state.mapKey = key;
+  }
+  return state.an.graphMap;
+}
 
 const reply = (id, type, body) => postMessage({ id, type, ...body });
 
@@ -53,6 +65,35 @@ self.onmessage = async (e) => {
           while (lo <= hi) { const mid = (lo + hi) >> 1; const v = state.filtered[mid]; if (v === i) { pos = mid; break; } if (v < i) lo = mid + 1; else hi = mid - 1; }
         }
         reply(msg.id, "position", { pos });
+        break;
+      }
+      case "graph": {           // nodes + edges, optionally restricted by expression / protocols / time
+        if (!state) return reply(msg.id, "error", { message: "No capture loaded" });
+        const mapping = mappingFor(msg.limits, msg.expanded, msg.pinned);
+        try {
+          const g = buildGraph(state.an, { mapping, expr: msg.expr, protos: msg.protos, range: msg.range });
+          reply(msg.id, "graph", { graph: g });
+        } catch (err) {
+          if (!(err instanceof FilterError)) throw err;
+          reply(msg.id, "graph", { error: err.message, pos: err.pos });
+        }
+        break;
+      }
+      case "search": {
+        if (!state?.an.graphMap) return reply(msg.id, "search", { results: [] });
+        reply(msg.id, "search", { results: searchGraph(state.an, state.an.graphMap, msg.q, 30) });
+        break;
+      }
+      case "groupMembers": {
+        if (!state?.an.graphMap) return reply(msg.id, "groupMembers", { members: [] });
+        reply(msg.id, "groupMembers", { members: groupMembers(state.an, state.an.graphMap, msg.groupId, 200) });
+        break;
+      }
+      case "packetNodes": {     // which graph nodes a packet is drawn between
+        const m = state?.an.graphMap, i = msg.no - 1;
+        if (!m || i < 0 || i >= state.an.n) return reply(msg.id, "packetNodes", { src: null, dst: null });
+        const s = srcNode(state.an, m, i), d = dstNode(state.an, m, i);
+        reply(msg.id, "packetNodes", { src: s >= 0 ? m.ids[s] : null, dst: d >= 0 ? m.ids[d] : null });
         break;
       }
       case "packet": {

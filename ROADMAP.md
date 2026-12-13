@@ -1,22 +1,16 @@
 # PacketLens 2.0 roadmap
 
-Goal: a privacy-first, evidence-driven, visual network forensics platform that runs entirely
-in the browser. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design.
+Goal: a privacy-first, evidence-driven, topology-first network forensics tool that runs
+entirely in the browser. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design.
 
 Status legend: ✅ done and tested · 🟡 partly done (what's missing is listed) · ⬜ not started
 
-Each phase is independently testable. It has to keep the app runnable and update this file
-with what's done, what's pending and its known limitations.
+A feature is only marked done when it works end to end and has been checked (tests and/or the
+browser checks listed). UI that exists without working data behind it is not "done".
 
 ---
 
-## Phase 0: Assessment and planning ✅
-
-- ✅ Assessment of the original live-capture code (ARCHITECTURE.md §1)
-- ✅ Target architecture, technology choices, directory layout, worker protocol
-- ✅ This roadmap
-
-## Phase 1: PCAP analysis foundation ✅
+## Foundation: PCAP analysis engine ✅ (commit 1042faa)
 
 | Item | Status |
 |---|---|
@@ -33,103 +27,104 @@ with what's done, what's pending and its known limitations.
 | Packet filter language (fields, CIDR, flags, states, names, boolean logic, error positions) | ✅ |
 | Virtualised packet table + packet details (layer tree linked to the hex dump, read on demand) | ✅ |
 | Overview: protocol distribution, traffic over time, top talkers, internal/external split, capture quality | ✅ |
-| Logical communication topology (aggregated, draggable, pan/zoom, click for details) | ✅ |
-| Tests: 60 `node --test` tests: parser, byte order, PCAPNG options, malformed/random input, decoders, aggregation, filter, pipeline. Packet-by-packet cross-check against scapy (36 packets) and tcpdump (7 files) | ✅ |
+| Tests: 72 `node --test` tests (60 engine + 12 graph/layout): parser, byte order, PCAPNG options, malformed/random input, decoders, aggregation, filter, pipeline. Packet-by-packet cross-check against scapy (36 packets) and tcpdump (7 files) | ✅ |
 | Benchmarks with real measurements ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)): 1M packets in 6.7 s, 126 MB | ✅ |
 | README, SECURITY, CONTRIBUTING, docs/DEPLOYMENT | ✅ |
 
-**Known limitations (Phase 1):**
+**Known limitations (engine):**
 - No IP fragment reassembly and no TCP stream reassembly. Application metadata split across
   segments (e.g. a ClientHello larger than one segment) is reported as partial, so SNI can be
-  missing. Planned with Phase 8.
+  missing. Planned with protocol journeys.
 - TLS is metadata only, never decrypted. QUIC short-header packets are only labelled on port 443/80.
 - No 802.11, PPP, USB or other non-IP link types (listed as unsupported). 802.3/LLC frames (STP,
   CDP) and LLDP are recognised but not decoded.
 - Device identity is the MAC address. Devices behind a router appear only as the router's MAC,
   and randomised MACs can make one device look like several. There's no OUI vendor table yet
-  (licence review pending, Phase 9).
+  (needs a licence review of the data source).
 - Gateway detection is a heuristic (forwarding for several external addresses) unless DHCP
   announces the router.
 - The filter language is PacketLens's own, close to but not compatible with Wireshark's.
-- The topology is logical. It can't show switches, access points or anything not in the capture.
-- Benchmarks are Node-only; in-browser numbers are planned for Phase 14.
 
-## Phase 2: Network Time Machine ⬜
-Replay from capture timestamps: play/pause, seek, speed, step through events, and canvas
-animation of packets between nodes, aggregated at high rates. Nodes appear when first
-*observed* (worded as such). Filters by device/protocol/conversation/time. Click a dot to
-open its packet. The table, graph, timeline and selection stay in sync.
+## Redesign Phase 1: Simplified navigation ✅
 
-## Phase 3: Detection engine ⬜
-Passive, offline, modular rules with configurable parameters: network/port scanning (port of
-`packetlens/scans.py`), ARP mapping anomalies, unexpected DHCP servers, IP conflicts,
-abnormal volume, failed connections, unusual DNS, beaconing, possible exfiltration, unusual
-internal communication, plaintext protocols, abnormal device behaviour.
-Each alert has an ID, name, severity, confidence, first/last time, devices, conversations,
-packet numbers, explanation, reasons, legitimate explanations, next steps and limitations.
-Precision/recall are measured on labelled datasets where available.
+| Item | Status |
+|---|---|
+| Left sidebar, placeholder pages and phase badges removed; only working features are reachable | ✅ |
+| Horizontal toolbar: Topology · Split · Packets · Overview · Tools | ✅ |
+| Topology is the default view after a capture loads; Overview kept as a secondary view | ✅ |
+| Tools menu: Conversations & flows, Device list, Capture file details, Settings (dialogs) | ✅ |
+| Device profiles moved into the node details panel ("Device profile & evidence") | ✅ |
+| Python live mode archived, unchanged and still tested, in [`legacy/`](legacy/README.md) | ✅ |
 
-## Phase 4: Investigation workspace ⬜
-Correlated incidents (chronological, not causal), incident graph, notes, bookmarks,
-acknowledgement, status, false-positive marking, summary. Evidence links jump to the packet,
-flow, time and node. MITRE ATT&CK mappings only where the evidence supports them.
-Saved in IndexedDB.
+## Redesign Phase 2: Topology (3D / 2D) and Split view 🟡
 
-## Phase 5: Capture comparison ⬜
-Two or more captures compared on devices, conversations, destinations, protocols,
-normalised volume and rates, DNS, encryption metadata, findings and behaviour. Side-by-side
-graphs plus a difference graph. Caveats about observation point and completeness.
+| Item | Status |
+|---|---|
+| Graph model built in the worker from the packet columns in one pass, with stable node ids (`d<n>` device, `h<n>` IP endpoint, `m<n>` group MAC, `g:local` / `g:ext` / `g:mcast` groups) | ✅ |
+| Distinct node kinds: MAC devices, IP endpoints, gateways (observed via DHCP vs inferred), aggregated groups | ✅ |
+| Explicit limits (default 150 local, 50 external, configurable in Settings); gateways and DHCP servers first; everything else grouped **and counted**. Internal IP endpoints without a device can no longer bypass the limit (regression test) | ✅ |
+| Every packet attributed to an edge, a node or "without a drawable endpoint" (shown in the status bar); test asserts the sum | ✅ |
+| No forced star: external addresses connect to the internal endpoint that talked to them | ✅ |
+| Deterministic Barnes–Hut layout in a separate worker, 2D and 3D; positions fixed after layout; expanding a group pins existing nodes so nothing moves | ✅ |
+| 3D (vendored 3d-force-graph / three.js, WebGL) with orbit controls; render loop paused when idle; resources disposed on capture change | ✅ |
+| 2D canvas renderer: the 2D mode and the automatic fallback without WebGL; pan, zoom, drag, keyboard pan/zoom; redraws only on change | ✅ |
+| Node size by traffic, thin edges coloured by main protocol, protocol rings around nodes | ✅ |
+| Click to inspect, double-click to focus, neighbours highlighted and the rest dimmed; edge click shows the pair's traffic | ✅ |
+| Search by IP, MAC or name across the whole capture, including grouped addresses (drawn individually on pick) | ✅ |
+| Fit / reset camera, full screen, expand groups ("show N more"), group member list | ✅ |
+| Filters: protocol (same node ids, counts recomputed in the worker), internal / external / multicast | ✅ |
+| Labels by importance (selection, gateways, traffic) and zoom, with collision avoidance; drawn as canvas text, never HTML | ✅ |
+| Keyboard-accessible node table ("List"); search results navigable with arrow keys | ✅ |
+| Split view: topology + packet table + details/hex, resizable divider | ✅ |
+| Synchronised selection: node / edge → `node==` filter on the table; packet → its two endpoints highlighted | ✅ |
+| Directional packet animations | ⬜ needs real packet timing: Phase 3 (no decorative particles) |
+| Time-range filter on the graph | ⬜ Phase 3 (the worker's graph query already accepts a time range; no UI yet) |
+| Collapsible timeline panel in Split | ⬜ Phase 3 |
 
-## Phase 6: Capture visibility and blind-spot report ⬜
-Classifies what's directly observable, inferred, partially observable, encrypted, unknown or
-lacking evidence: truncation, gaps, incomplete handshakes, unsupported protocols, and the
-limits of identification and topology. (Phase 1 already collects the raw counts.)
+**Known limitations (Phase 2):**
+- The 3D library injects `<style>` elements; the CSP blocks them (by design) and the browser
+  logs a CSP message for each. The needed rules are in `app.css`.
+- In 3D, picking a node needs the pointer to have moved over it first (the library's hover
+  picking runs in its render loop, which is paused while idle). Keyboard users can use search
+  and the List table.
+- Rendering frame rates were not measured: the embedded test browser throttles animation
+  frames, so any number from it would be wrong. Layout and query timings are measured
+  ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
+- Device grouping beyond the limits is by traffic only; subnet-based grouping is not done yet.
 
-## Phase 7: Privacy exposure analyser ⬜
-What an observer learns: addresses, names, DNS, SNI, service discovery, passive OS hints,
-timing, and plaintext fields (flagged, never shown in reports). Encryption coverage,
-recommendations, and sanitised export with pseudonymised identifiers.
+## Redesign Phase 3: Time Machine ⬜
+A timeline under the topology (not a separate page): play/pause, rewind/fast-forward, step,
+seek, speed, zoomable histogram with selectable resolution, range selection, skip idle periods
+(showing the skipped duration) and jump to the next event. Real timestamps; packet numbers kept;
+out-of-order and missing timestamps handled and reported. Particles are observed packets or
+labelled aggregates, never decorative; high rates are aggregated.
+Worker: bounded time-range, histogram, playback-batch, node/edge-activity and seek queries over
+the existing typed arrays (no full index sent to the page). Playback, rendering and parsing
+stay separate.
 
-## Phase 8: Protocol journeys ⬜
-Sequence diagrams per conversation: ARP, DHCP, DNS, the TCP handshake and teardown, the TLS
-handshake, HTTP and ICMP. Every step links to its packet and missing steps are marked as
-missing.
+## Redesign Phase 4: Findings and investigation ⬜
+Passive, offline detection (scans, ARP anomalies, unexpected DHCP servers, IP conflicts, failed
+connections, unusual DNS, beaconing, plaintext protocols), each finding with evidence packets,
+confidence, legitimate explanations and limitations; suspicious nodes and edges highlighted on
+the topology; investigation timelines; capture comparison; privacy-exposure and
+capture-visibility reports. Secrets are never shown in reports.
 
-## Phase 9: Device behaviour profiles ⬜
-Per-device profile, periodicity, history across captures, and baseline deviations explained
-in words (no unexplained risk scores). Optional OUI vendor table: needs a licence review of
-the data source.
+## Later
+- Protocol journeys (sequence diagrams per conversation, with missing steps marked missing),
+  which needs TCP stream reassembly.
+- Device behaviour profiles across captures; optional OUI vendor table (licence review first).
+- Local import of Zeek / Suricata / firewall logs, correlated by time and flow.
+- Reports (JSON, CSV, HTML, print) with file hash, engine version, settings and evidence references.
+- Guided labs on bundled synthetic captures.
+- Very large captures (IndexedDB-backed indexes) and a static-hosting deployment. **Needs the
+  owner's decision on a LICENSE first.**
 
-## Phase 10: Security log correlation ⬜
-Local import of Zeek, Suricata EVE JSON, firewall logs and structured events. Correlation by
-time (with clock-skew tolerance), addresses, ports, protocol and flow ID. One timeline that
-shows the source of every finding.
-
-## Phase 11: Reports ⬜
-Summary, security assessment, incident, comparison, privacy and visibility reports as JSON,
-CSV, HTML and print/PDF. Each includes the file hash, engine version, settings, evidence
-references, limitations and timestamps.
-
-## Phase 12: Investigation labs ⬜
-Bundled synthetic captures: The Unknown Device, The Silent Scanner, The Suspicious Connection,
-The Encrypted Network, The Missing Packets, Normal vs Suspicious, Understanding DNS,
-Understanding TCP. Each has questions, hints, evidence selection and answer checking.
-One is a recruiter-friendly demo that opens instantly.
-
-## Phase 13: Explainable AI analyst (optional) ⬜
-Only after the deterministic engine is reliable. It explains existing findings with citations
-(packet numbers, flows, alert IDs), needs explicit consent before any data leaves the browser,
-and treats packet contents as untrusted data.
-
-## Phase 14: Performance and deployment ⬜
-Profiling at 1M+ packets, IndexedDB-backed indexes for very large captures, a GitHub Pages /
-Cloudflare Pages workflow, and a security header configuration. **Needs the owner's decision on
-a LICENSE first.**
+Out of scope: active scanning, exploitation, sending captured traffic anywhere, and AI features.
 
 ---
 
-## Legacy live mode (`packetlens/`)
+## Legacy live mode ([`legacy/`](legacy/README.md))
 
-Kept working and unchanged: Steps 1–5 plus Step 7 part 1 (live scan detection). Step 6 (monitor
-mode) and the rest of Step 7 (ARP spoofing, rogue DHCP) move into the offline detection engine
-(Phase 3), where they apply to any capture.
+The original macOS live dashboard (Python + scapy), archived unchanged: Steps 1–5 plus Step 7
+part 1 (live scan detection). Its 70 tests still pass. Its detection ideas (scans, ARP spoofing,
+rogue DHCP) move to the offline findings engine in Redesign Phase 4.

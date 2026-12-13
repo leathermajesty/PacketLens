@@ -6,6 +6,7 @@
 //   port==443                   port, tcp.port, udp.port; sport/dport, tcp.srcport, ...
 //   len>1000  no>=100  no<200   frame length and packet number (frame.len, frame.number)
 //   flow==12  conv==3           a flow or conversation from the Conversations view
+//   node==d3  node==g:ext       a node of the communication graph (source or destination)
 //   name~example.com            DNS name, TLS SNI, HTTP host, DHCP host name (contains)
 //   syn  rst  fin  ack          TCP flags present
 //   malformed truncated unsupported broadcast multicast byport
@@ -17,6 +18,7 @@
 import { isGroupMac, cidrMatcher } from "./addr.js";
 import { LAYER } from "./decode.js";
 import { FLAG } from "./analyzer.js";
+import { srcNode, dstNode } from "./graph.js";
 
 export class FilterError extends Error {
   constructor(message, pos) { super(message); this.pos = pos; }
@@ -33,7 +35,7 @@ const FIELD_ALIASES = {
   "port": "port", "tcp.port": "port", "udp.port": "port", "sport": "sport", "tcp.srcport": "sport", "udp.srcport": "sport",
   "dport": "dport", "tcp.dstport": "dport", "udp.dstport": "dport",
   "len": "len", "frame.len": "len", "no": "no", "frame.number": "no", "frame": "no",
-  "flow": "flow", "conv": "conv", "name": "name", "proto": "proto", "protocol": "proto",
+  "flow": "flow", "conv": "conv", "name": "name", "proto": "proto", "protocol": "proto", "node": "node",
 };
 const MAC_RE = /^[0-9a-f]{2}([:-][0-9a-f]{2}){5}$/i;
 
@@ -98,6 +100,15 @@ export function compileFilter(expr, an) {
     const v = tok.v;
     const neg = op === "!=";
     const wrap = (fn) => (neg ? (i) => !fn(i) : fn);
+    if (f === "node") {
+      // A node of the communication graph (device, address or group), using the worker's current
+      // graph mapping: matches packets whose source or destination is drawn as that node.
+      if (op !== "==" && op !== "!=") throw new FilterError("node supports == and != only", tok.pos);
+      const m = an.graphMap;
+      const k = m?.index.get(v);
+      if (k === undefined) throw new FilterError(`"${v}" isn't a node of the current graph`, tok.pos);
+      return wrap((i) => srcNode(an, m, i) === k || dstNode(an, m, i) === k);
+    }
     if (f.startsWith("ip")) {
       if (op !== "==" && op !== "!=") throw new FilterError("Addresses support == and != only", tok.pos);
       const m = cidrMatcher(v);
@@ -201,7 +212,7 @@ export function compileFilter(expr, an) {
     if (fname && nxt && nxt.t === "word" && !isWord(nxt, "and", "or", "not")) {
       const ok = fname.startsWith("ip") ? cidrMatcher(nxt.v) !== null
         : fname.startsWith("mac") ? MAC_RE.test(nxt.v)
-        : ["name", "proto"].includes(fname) ? true : /^\d+$/.test(nxt.v);
+        : ["name", "proto", "node"].includes(fname) ? true : /^\d+$/.test(nxt.v);
       if (ok) { k++; return field(tok.v, fname === "name" ? "~" : "==", nxt); }
     }
     return bare(tok);

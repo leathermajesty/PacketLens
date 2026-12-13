@@ -75,6 +75,9 @@ const PROTO_HUE = {
   ARP: "--p-arp",
 };
 export const protoColor = (p) => `var(${PROTO_HUE[p] || "--p-other"})`;
+export const protoVar = (p) => PROTO_HUE[p] || "--p-other";
+/** Resolved value of a CSS custom property on the root (for canvas / WebGL drawing). */
+export const cssVar = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
 /** A link-like button that jumps to a packet number. */
 export function packetLink(no, onGo, label) {

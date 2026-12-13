@@ -11,7 +11,7 @@ const MAX_SPACER = 8_000_000;   // browsers cap element heights; past this, scro
 const COLS = ["No.", "Time (s)", "Source", "Destination", "Protocol", "Length", "Info"];
 const FLAGGED = 2 | 1 | 4;       // malformed, truncated, unsupported
 
-export function createPacketsView(root, { request, onFilterApplied }) {
+export function createPacketsView(root, { request, onFilterApplied, onSelect }) {
   const state = { total: 0, gen: 0, pages: new Map(), selPos: -1, selNo: null, filter: "", detailNo: null };
 
   const input = el("input", { type: "text", spellcheck: "false", autocomplete: "off", "aria-label": "Packet filter",
@@ -22,7 +22,7 @@ export function createPacketsView(root, { request, onFilterApplied }) {
       el("code", null, "ip==10.0.0.5"), " ", el("code", null, "ip.src==10.0.0.0/8"), " ", el("code", null, "mac==aa:bb:cc:dd:ee:ff")),
     el("div", null, "Ports & sizes: ", el("code", null, "port 443"), " ", el("code", null, "dport==53"), " ", el("code", null, "len>1000"), " ", el("code", null, "no>=100"),
       "  Names: ", el("code", null, "name~google"), " (DNS, TLS SNI, HTTP Host, DHCP)  Flags: ", el("code", null, "syn"), " ", el("code", null, "rst"), " ", el("code", null, "malformed"), " ", el("code", null, "truncated")),
-    el("div", null, "Combine with ", el("code", null, "and"), " ", el("code", null, "or"), " ", el("code", null, "not"), " and parentheses. ", el("code", null, "flow==N"), " / ", el("code", null, "conv==N"), " come from the Conversations view. Keys: ", el("kbd", null, "/"), " focus filter, ", el("kbd", null, "↑"), el("kbd", null, "↓"), " move, ", el("kbd", null, "Esc"), " clear."));
+    el("div", null, "Combine with ", el("code", null, "and"), " ", el("code", null, "or"), " ", el("code", null, "not"), " and parentheses. ", el("code", null, "flow==N"), " / ", el("code", null, "conv==N"), " come from Tools → Conversations, ", el("code", null, "node==ID"), " from the topology. Keys: ", el("kbd", null, "/"), " focus filter, ", el("kbd", null, "↑"), el("kbd", null, "↓"), " move, ", el("kbd", null, "Esc"), " clear."));
   const helpBtn = el("button", { class: "btn small", title: "Filter syntax", onclick: () => { help.hidden = !help.hidden; } }, "?");
   const clearBtn = el("button", { class: "btn small", onclick: () => setFilter("") }, "Clear");
 
@@ -33,8 +33,7 @@ export function createPacketsView(root, { request, onFilterApplied }) {
   const tree = el("div", { class: "tree" }, el("div", { class: "empty" }, "Select a packet to see its layers."));
   const hex = el("div", { class: "hex", "aria-label": "Hex dump" });
   const detail = el("div", { class: "detail" }, tree, hex);
-  fill(root, 
-    el("h2", null, "Packets"),
+  fill(root,
     el("div", { class: "filterbar" }, input, helpBtn, clearBtn, msg),
     help,
     el("div", { class: "split" }, vt, splitter, detail),
@@ -182,6 +181,7 @@ export function createPacketsView(root, { request, onFilterApplied }) {
     state.selNo = no;
     scrollToPos(pos);
     showDetail(no);
+    onSelect?.(no);
   }
 
   /** Scroll to and select packet `no`, clearing the filter if it hides that packet. */
@@ -242,6 +242,8 @@ export function createPacketsView(root, { request, onFilterApplied }) {
     setFilter, locate,
     async load() { input.value = ""; state.filter = null; state.selNo = null; state.detailNo = null; await apply(""); },
     focusFilter() { input.focus(); input.select(); },
+    get filter() { return state.filter || ""; },
+    refresh() { render(); },
   };
 }
 

@@ -222,50 +222,45 @@ export function renderConversations(root, S, { onFilter }) {
         S.counts.flows > S.flows.length ? el("p", { class: "muted" }, `The ${fmtNum(S.flows.length)} largest of ${fmtNum(S.counts.flows)} are listed.`) : null);
     }
   }
-  fill(root, el("h2", null, "Conversations"), tabs, body);
+  fill(root, tabs, body);
   draw();
 }
 
 // ---------------------------------------------------------------------------- devices
 
-export function renderDevices(root, S, { onFilter, onPacket, onTopology, focus }) {
-  const list = el("div");
-  const detail = el("div");
-  function show(d) {
-    fill(detail, el("section", { class: "card", style: { marginTop: "12px" } },
-      el("h3", null, "Device profile (basic)"),
-      el("div", { class: "title", style: { fontWeight: 700, fontSize: "15px" } }, d.names[0]?.value || d.ips[0]?.ip || d.mac),
-      el("dl", { class: "kv", style: { marginTop: "8px" } },
-        el("dt", null, "MAC address"), el("dd", { class: "mono" }, d.mac, el("div", { class: "prov" }, d.randomized ? "Locally administered bit set: often a randomised / private address (phones, laptops), or a virtual interface." : "Globally unique (manufacturer-assigned) format.")),
-        el("dt", null, "IP addresses"), el("dd", null, d.ips.length ? d.ips.map((x) => el("div", null, el("span", { class: "mono" }, x.ip), kindTag("observed"), el("span", { class: "prov" }, ` ${x.how} · first in `, packetLink(x.packet, onPacket), ` · ${plural(x.count, "time")}`))) : "None observed"),
-        el("dt", null, "Names"), el("dd", null, d.names.length ? d.names.map((x) => el("div", null, x.value, kindTag(x.kind), el("span", { class: "prov" }, ` ${x.source} · `, packetLink(x.packet, onPacket)))) : "None observed"),
-        el("dt", null, "Looks like"), el("dd", null, d.kindHint ? [d.kindHint.value, kindTag("inferred"), el("span", { class: "prov" }, ` from ${d.kindHint.source}`)] : el("span", { class: "muted" }, "No hint")),
-        el("dt", null, "Roles"), el("dd", null, d.roles.length ? d.roles.map((r) => el("div", null, r.value, kindTag(r.kind), el("div", { class: "prov" }, r.source, " · ", packetLink(r.packet, onPacket)))) : el("span", { class: "muted" }, "None identified")),
-        el("dt", null, "First observed"), el("dd", null, `${d.first.toFixed(3)} s `, packetLink(d.firstNo, onPacket), el("div", { class: "prov" }, "First appearance in this capture, not necessarily when it joined the network.")),
-        el("dt", null, "Last observed"), el("dd", null, `${d.last.toFixed(3)} s `, packetLink(d.lastNo, onPacket)),
-        el("dt", null, "Traffic"), el("dd", null, `${fmtBytes(d.bytesOut)} sent (${plural(d.pktsOut, "packet")}) · ${fmtBytes(d.bytesIn)} received (${plural(d.pktsIn, "packet")})`),
-        el("dt", null, "Protocols sent"), el("dd", null, d.protocols.map(([p, n]) => el("span", { class: "pill" }, `${p} ${fmtNum(n)}`))),
-        d.externalPeers ? [el("dt", null, "External peers"), el("dd", null, `${fmtNum(d.externalPeers)} external IP addresses used this MAC as their Ethernet hop`)] : null),
-      el("p", null, el("button", { class: "btn small", onclick: () => onFilter(`mac==${d.mac}`) }, "Show its packets"), " ",
-        el("button", { class: "btn small", onclick: () => onTopology(d.id) }, "Show on topology")),
-      el("p", { class: "footnote" }, "Full behavioural profiles (periodicity, baselines, history across captures) are planned for Phase 9.")));
-    detail.scrollIntoView({ block: "nearest" });
-  }
-  list.append(dataTable([
-    { key: "name", label: "Name", sort: (d) => d.names[0]?.value || "~", render: (d) => d.names[0]?.value || el("span", { class: "faint" }, "—") },
-    { key: "mac", label: "MAC", render: (d) => el("span", { class: "mono" }, d.mac, d.randomized ? el("span", { class: "prov", title: "Locally administered (possibly randomised)" }, " ⓡ") : "") },
-    { key: "ips", label: "IP addresses", sort: (d) => d.ips[0]?.ip || "~", render: (d) => el("span", { class: "mono" }, d.ips.slice(0, 3).map((x) => x.ip).join(", ") + (d.ips.length > 3 ? ` +${d.ips.length - 3}` : "")) },
-    { key: "kind", label: "Looks like", sort: (d) => d.kindHint?.value || "~", render: (d) => d.kindHint?.value || "" },
-    { key: "roles", label: "Roles", sort: (d) => d.roles.length, render: (d) => d.roles.map((r) => el("span", { class: "pill", title: `${r.kind}: ${r.source}` }, r.value)) },
-    { key: "first", label: "First seen (s)", num: true, render: (d) => d.first.toFixed(3) },
-    { key: "bytes", label: "Traffic", num: true, sort: (d) => d.bytesOut + d.bytesIn, render: (d) => fmtBytes(d.bytesOut + d.bytesIn) },
-  ], S.devices, { onRow: show, initialSort: { key: "bytes", dir: -1 } }));
-  fill(root, 
-    el("h2", null, "Devices"),
-    el("p", { class: "lede" }, "Devices are identified by the MAC addresses that sent packets. Each address, name and role shows whether it was observed in a packet or inferred, and links to the evidence. Devices behind a router appear only as its MAC; captures without Ethernet headers have no devices."),
-    S.devices.length ? list : el("p", { class: "empty" }, "This capture has no MAC addresses (raw IP, loopback or Linux cooked without source addresses). See the IP addresses in Conversations."),
-    detail);
-  if (focus !== undefined) { const d = S.devices.find((x) => x.id === focus); if (d) show(d); }
+/** A device's profile: every item says whether it was observed or inferred, with its packet. */
+export function deviceProfile(d, { onPacket }) {
+  return el("dl", { class: "kv" },
+    el("dt", null, "MAC address"), el("dd", { class: "mono" }, d.mac, el("div", { class: "prov" }, d.randomized ? "Locally administered: often a randomised / private address (phones, laptops) or a virtual interface." : "Globally unique (manufacturer-assigned) format.")),
+    el("dt", null, "IP addresses"), el("dd", null, d.ips.length ? d.ips.map((x) => el("div", null, el("span", { class: "mono" }, x.ip), kindTag("observed"), el("div", { class: "prov" }, `${x.how} · first in `, packetLink(x.packet, onPacket), ` · ${plural(x.count, "time")}`))) : "None observed"),
+    el("dt", null, "Names"), el("dd", null, d.names.length ? d.names.map((x) => el("div", null, x.value, kindTag(x.kind), el("div", { class: "prov" }, `${x.source} · `, packetLink(x.packet, onPacket)))) : "None observed"),
+    el("dt", null, "Looks like"), el("dd", null, d.kindHint ? [d.kindHint.value, kindTag("inferred"), el("div", { class: "prov" }, `from ${d.kindHint.source}`)] : el("span", { class: "muted" }, "No hint")),
+    el("dt", null, "Roles"), el("dd", null, d.roles.length ? d.roles.map((r) => el("div", null, r.value, kindTag(r.kind), el("div", { class: "prov" }, r.source, " · ", packetLink(r.packet, onPacket)))) : el("span", { class: "muted" }, "None identified")),
+    el("dt", null, "First observed"), el("dd", null, `${d.first.toFixed(3)} s `, packetLink(d.firstNo, onPacket), el("div", { class: "prov" }, "First appearance in this capture, not necessarily when it joined the network.")),
+    el("dt", null, "Last observed"), el("dd", null, `${d.last.toFixed(3)} s `, packetLink(d.lastNo, onPacket)),
+    el("dt", null, "Protocols sent"), el("dd", null, d.protocols.map(([p, n]) => el("span", { class: "pill" }, `${p} ${fmtNum(n)}`))),
+    d.externalPeers ? [el("dt", null, "Forwarding"), el("dd", null, `${fmtNum(d.externalPeers)} external addresses used this MAC as their Ethernet hop`)] : null);
+}
+
+/** Device table (Tools → Device list). Clicking a row selects the device on the graph. */
+export function renderDeviceList(root, S, { onSelect }) {
+  fill(root,
+    el("p", { class: "lede" }, "Devices are the MAC addresses that sent or received packets. Click one to select it on the topology. Devices behind a router appear only as the router's MAC; captures without Ethernet headers have no devices."),
+    S.devices.length ? dataTable([
+      { key: "name", label: "Name", sort: (d) => d.names[0]?.value || "~", render: (d) => d.names[0]?.value || el("span", { class: "faint" }, "—") },
+      { key: "mac", label: "MAC", render: (d) => el("span", { class: "mono" }, d.mac, d.randomized ? el("span", { class: "prov", title: "Locally administered (possibly randomised)" }, " ⓡ") : "") },
+      { key: "ips", label: "IP addresses", sort: (d) => d.ips[0]?.ip || "~", render: (d) => el("span", { class: "mono" }, d.ips.slice(0, 3).map((x) => x.ip).join(", ") + (d.ips.length > 3 ? ` +${d.ips.length - 3}` : "")) },
+      { key: "kind", label: "Looks like", sort: (d) => d.kindHint?.value || "~", render: (d) => d.kindHint?.value || "" },
+      { key: "roles", label: "Roles", sort: (d) => d.roles.length, render: (d) => d.roles.map((r) => el("span", { class: "pill", title: `${r.kind}: ${r.source}` }, r.value)) },
+      { key: "first", label: "First seen (s)", num: true, render: (d) => d.first.toFixed(3) },
+      { key: "bytes", label: "Traffic", num: true, sort: (d) => d.bytesOut + d.bytesIn, render: (d) => fmtBytes(d.bytesOut + d.bytesIn) },
+    ], S.devices, { onRow: onSelect, initialSort: { key: "bytes", dir: -1 } })
+      : el("p", { class: "empty" }, "This capture has no MAC addresses (raw IP, loopback or Linux cooked without source addresses)."));
+}
+
+/** Capture file facts and quality (Tools → Capture file details). */
+export function renderCaptureDetails(root, S, { onPacket, onFilter, fileName }) {
+  fill(root, el("div", { class: "grid" }, card("Capture file", captureFacts(S, fileName)), card("Capture quality", quality(S, onPacket, onFilter))));
 }
 
 function short(s, n) { s = String(s); return s.length > n ? `${s.slice(0, n - 1)}…` : s; }

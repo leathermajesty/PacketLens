@@ -6,8 +6,8 @@ PacketLens has two parts:
 
 | Part | Where | What it is | Status |
 |---|---|---|---|
-| **PacketLens Analyzer** | `app/` | Browser-only, offline PCAP/PCAPNG forensics. Static files, no server, nothing uploaded. | **Primary**, Phase 1 built |
-| **PacketLens Live** (legacy) | `packetlens/` | Python + scapy live capture of the local Wi-Fi with a local web dashboard. | Kept as an optional mode, unchanged |
+| **PacketLens Analyzer** | `app/` | Browser-only, offline PCAP/PCAPNG forensics, topology first. Static files, no server, nothing uploaded. | **Primary**: engine + redesign Phases 1–2 built |
+| **PacketLens Live** (legacy) | `legacy/` | Python + scapy live capture of the local Wi-Fi with a local web dashboard. | Archived, unchanged, still tested |
 
 This document covers the assessment of the original code, the decisions for the browser
 platform, and how the pieces fit.
@@ -79,8 +79,10 @@ Security notes: the old UI never uses `innerHTML` (good; packet text is set via
                               Browser tab (everything runs here)
 ┌──────────────────────────────────────────────────────────────────────────────────┐
 │  Main thread (UI only)                                                           │
-│  main.js ── nav / views ── table.js (virtual) ── topology.js (SVG) ── charts     │
-│      │  postMessage(File)                ▲ summaries, row pages, packet details  │
+│  main.js ── toolbar / workspaces / dialogs ── packets.js (virtual table)         │
+│      │      graphview.js: 3D (vendored 3d-force-graph, WebGL) or 2D canvas        │
+│      │  postMessage(File)                ▲ summaries, row pages, packet details, │
+│      │                                   │ graph (bounded), search, endpoints    │
 │      ▼                                   │                                       │
 │  ┌────────────────────────────── Web Worker (worker.js) ───────────────────────┐ │
 │  │ reader.js   File.slice() in 4 MiB chunks → PCAP / PCAPNG records             │ │
@@ -90,6 +92,10 @@ Security notes: the old UI never uses `innerHTML` (good; packet text is set via
 │  │ analyzer.js columnar packet index (typed arrays) + devices + conversations + │ │
 │  │             flows + protocol / volume / timeline stats + network context     │ │
 │  │ filter.js   filter expressions compiled to a predicate over the index        │ │
+│  │ graph.js    nodes/edges aggregated from the columns under explicit limits    │ │
+│  └─────────────────────────────────────────────────────────────────────────────┘ │
+│  ┌──────────── Layout worker (layout-worker.js + core/layout.js) ──────────────┐ │
+│  │ deterministic Barnes–Hut force layout, 2D or 3D, once per graph change       │ │
 │  └─────────────────────────────────────────────────────────────────────────────┘ │
 │  localStorage: settings only.  IndexedDB (later): saved investigations.          │
 └──────────────────────────────────────────────────────────────────────────────────┘
@@ -106,8 +112,8 @@ Security notes: the old UI never uses `innerHTML` (good; packet text is set via
 | Threading | One module Web Worker per capture | Parsing never blocks the UI. Cancel = `worker.terminate()`, which is instant and frees all memory. |
 | Memory | Packets are not kept. A **columnar index** (typed arrays: time, length, protocol, endpoints, ports, flags, flow id, file offset) about 64 B/packet; details are re-read from the `File` on demand | A 1M-packet capture costs about 70 MB instead of gigabytes. The original file is only ever read. |
 | Large files | Streamed with `Blob.slice()`. Hard limit `maxPackets` (default 3M, configurable) with an explicit "analysis stopped at N packets" notice | Bounded memory, nothing silent |
-| Graph | Own SVG graph with a small force layout; external hosts aggregated (top N individually, the rest grouped) | Phase 1 graphs are ≤ 150 nodes after aggregation, and a library would be 100–400 KB that must be vendored (no CDN). Cytoscape.js stays the planned upgrade if graph features outgrow this. |
-| Animation (Phase 2) | Canvas 2D layer over the SVG graph | Thousands of moving dots are cheap on canvas and expensive as DOM nodes |
+| Graph | Graph model and layout are ours (`core/graph.js`, `core/layout.js`, in workers); rendering is 3d-force-graph (WebGL, vendored) for 3D and our own canvas renderer for 2D and as the fallback | See §5. The library only draws, picks and moves the camera; it never runs its own simulation, so positions are deterministic and stable. |
+| Animation (redesign Phase 3) | Observed packets / labelled aggregates drawn over the graph, driven by worker playback batches | No decorative particles; volume aggregated |
 | Persistence | `localStorage` for settings; IndexedDB for investigations (Phase 4) | Nothing about a capture is stored unless the user saves it; "Clear local data" wipes both |
 | Rendering safety | Untrusted strings only via `textContent` / `setAttribute`; never `innerHTML` with data; strict CSP in `index.html` (`default-src 'self'`, no inline script, `connect-src 'self'`) | Packet contents are attacker-controlled |
 | Tests | `node --test` (built into Node ≥ 20), zero npm dependencies; fixtures generated with scapy and cross-checked against scapy's dissection and tcpdump | Reproducible and independent of the parser being tested |
@@ -150,8 +156,9 @@ Unknown link types, EtherTypes, IP protocols or application protocols are **coun
 app/                       static site: deploy this folder as-is
   index.html               shell + strict CSP
   css/app.css              theme (from the legacy dashboard)
-  js/main.js               UI bootstrap, navigation, worker client
+  js/main.js               UI bootstrap, toolbar workspaces, dialogs, worker client
   js/worker.js             analysis worker (message protocol below)
+  js/layout-worker.js      layout worker (positions only)
   js/core/                 pure modules: no DOM, also run under Node for tests
     bytes.js               bounds-checked reads
     sha256.js              incremental SHA-256
@@ -162,15 +169,17 @@ app/                       static site: deploy this folder as-is
     addr.js                IP/MAC formatting and classification
     hints.js               device-kind hints
     analyzer.js            columnar index, devices, conversations, flows, stats
-    filter.js              filter language → predicate
+    filter.js              filter language → predicate (incl. node== for graph nodes)
+    graph.js               graph mapping (limits, groups, stable ids), aggregation, search
+    layout.js              Barnes–Hut force layout (2D/3D), overlap removal, pinning
   js/ui/                   DOM code only
-    table.js               virtualised packet table
-    topology.js            logical communication graph
-    views.js               overview, conversations, devices, visibility
-    format.js              shared formatting
+    packets.js             virtualised packet table + details + hex
+    graphview.js           topology: 3D/2D renderers, search, filters, details panel
+    views.js               overview, conversations, device list/profile, capture details
+    dom.js                 safe DOM helpers and formatting
+  vendor/                  3d-force-graph.min.js (+ LICENSE, README with version and SHA-256)
   samples/demo.pcap        synthetic sample capture (labelled as such in the UI)
-packetlens/                legacy live-capture app (Python), unchanged
-tests/                     Python tests for the legacy app
+legacy/                    archived live-capture app (Python) and its tests
 tests/js/                  node --test suites for app/js/core
 tests/fixtures/            synthetic captures + scapy-derived expectations
 tools/                     fixture generator, cross-check and benchmark scripts
@@ -185,6 +194,10 @@ docs/                      BENCHMARKS.md, DEPLOYMENT.md
 | `{type: "rows", filterId, start, count}` | `rows {start, rows[]}` |
 | `{type: "filter", expr}` | `filtered {filterId, count, error?}` |
 | `{type: "packet", no}` | `packet {no, layers[], hex, warnings[]}` |
+| `{type: "graph", limits, expanded, pinned, protos?, expr?, range?}` | `graph {graph: {nodes, edges, stats}}`: bounded by the limits; same node ids whatever the filter |
+| `{type: "search", q}` | `search {results[]}`: devices and addresses (≤ 30), with the node that draws them |
+| `{type: "groupMembers", groupId}` | `groupMembers {members[]}` (≤ 200, largest first) |
+| `{type: "packetNodes", no}` | `packetNodes {src, dst}`: graph node ids of a packet's two ends |
 
 A request id on every message pairs replies with requests. Cancelling = terminate the worker.
 
@@ -195,3 +208,72 @@ A request id on every message pairs replies with requests. Cancelling = terminat
 * **Untrusted input:** capture files, and every string inside them. Every read is bounds-checked (`bytes.js`). Lengths from headers are validated against the remaining data and sane maxima (snaplen ≤ 256 KiB, block ≤ 16 MiB). Loops always advance. Decoder exceptions are caught per packet and recorded as "malformed at layer X".
 * **Confidentiality:** capture bytes never leave the tab. The CSP's `connect-src 'self'` blocks exfiltration even by a bug. There are no third-party scripts.
 * **Secrets:** the packet details view shows payload bytes (that's its purpose). Reports (Phase 7+) redact credentials, cookies and tokens.
+
+---
+
+## 5. Topology-first redesign (assessment and design, December 2026)
+
+### Where it started
+The Phase 1 analyzer had a 210 px sidebar with 17 entries, nine of them "planned" placeholder
+pages, and a Phase 1 SVG topology: O(n²) synchronous force layout on the main thread, every
+internal IP endpoint without a MAC added outside the node budget, and redraws on every drag
+frame. The engine underneath (reader, decoders, columnar index, worker, filter, virtual table,
+devices, conversations, flows, packet details, SHA-256, capture quality, tests) was sound and is
+reused unchanged.
+
+### What changed
+| Area | Change |
+|---|---|
+| Navigation | Toolbar workspaces (Topology · Split · Packets · Overview) + Tools menu with dialogs; placeholders and phase badges removed; Topology is the default |
+| Kept as is | `reader`, `decode`, `analyzer` columns, `pipeline`, filter language, packet table/details/hex, overview, conversations/flows (now a dialog), device profiles (now in the node panel) |
+| Modified | `filter.js` (`node==`), `worker.js` (graph/search/groupMembers/packetNodes), `packets.js` (selection callback, compact header), `views.js` (profile split from the list) |
+| New | `core/graph.js`, `core/layout.js`, `layout-worker.js`, `ui/graphview.js`, `vendor/` |
+| Removed | `ui/topology.js` (SVG graph, replaced); legacy Python moved to `legacy/` |
+
+### Graph library choice
+**3d-force-graph 1.80.3** (MIT; three.js and d3-force-3d inside, all MIT/ISC/BSD-3), vendored as
+one 1.5 MB UMD file and loaded only when 3D is used. Chosen because it gives a WebGL scene,
+orbit controls, picking and camera transitions in one maintained package that runs from a
+`<script>` tag without a build step. Checked against our CSP: it needs no `eval` unless its
+ngraph engine is selected (we never do), its `innerHTML` tooltips are disabled, and its injected
+styles are blocked and supplied from `app.css` instead. The 2D mode is our own canvas renderer
+(a few hundred lines) so it works without WebGL and without the library at all.
+
+### Graph data model
+* **Units** are MAC devices, IP endpoints that no device owns, and destination group MACs.
+  Internal addresses claimed by a device are drawn on that device.
+* **Mapping** (`graphMapping`): from whole-capture totals, the busiest units (gateways and DHCP
+  servers first) up to the limits are drawn individually. Everything else goes to `g:local`,
+  `g:ext` or `g:mcast`, which carry member counts. Users can expand groups or pin units found
+  by search. The mapping depends only on limits, expansions and pins, so ids are stable while
+  filtering.
+* **Aggregation** (`buildGraph`): one pass over the typed columns per query. Each packet adds to
+  its source and destination node and to their edge, or is counted as same-node or unplaced.
+  Nodes carry kind, scope, gateway provenance, packets, bytes in/out, first/last time and top
+  protocols. Edges carry per-direction packets, bytes, top protocols, up to 50 conversation ids
+  and first/last time.
+* **Positions** live in the page, keyed by node id, per 2D/3D. New nodes are laid out with
+  existing ones pinned.
+
+### Playback architecture (Phase 3, designed, not built)
+The worker owns time: a sorted index of packet order by timestamp (handles out-of-order and
+missing timestamps), a histogram query at a chosen resolution, and playback batches for a
+`[t0, t1)` window. The batches return per-edge packet counts plus up to N individual packets
+with numbers, so particles are always observed packets or labelled aggregates. The page runs
+the clock and requests the next window ahead of time. Rendering only consumes batches. Seek
+cancels outstanding batches by generation number.
+
+### Performance risks and mitigations
+| Risk | Mitigation (measured in docs/BENCHMARKS.md) |
+|---|---|
+| Many endpoints → unreadable / slow graph | Explicit limits; 8,046 endpoints → 202 drawn nodes |
+| Layout cost and jank | Barnes–Hut in a worker, once per graph change; 202 nodes in ≤ 0.35 s |
+| Re-aggregation per filter | One typed-array pass: 194 ms at 1M packets |
+| Continuous WebGL rendering | Render loop paused after 1.5 s idle; disposed on capture change |
+| Large edge counts | Edge drawing is O(edges) per frame; 6,338 edges at 1M packets (not yet frame-rate measured) |
+
+### Privacy implications
+Nothing new leaves the browser: the library is served from `app/vendor/`, makes no requests,
+and CSP `connect-src 'self'` would block any. Decoded strings (names, SNI, hostnames) reach the
+graph only as canvas text or `textContent`. The only new stored item is the 2D/3D preference
+in `localStorage`, which "Clear all local data" removes.

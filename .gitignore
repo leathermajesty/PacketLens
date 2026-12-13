@@ -6,8 +6,11 @@ __pycache__/
 # Captures from your own network contain real MAC/IP addresses - keep them local.
 *.pcap
 *.pcapng
-# ...except the made-up demo capture
+# ...except the made-up captures (documentation addresses only, RFC 5737/3849/7042)
 !samples/demo.pcap
+!app/samples/demo.pcap
+!tests/fixtures/**/*.pcap
+!tests/fixtures/**/*.pcapng
 
 # macOS
 .DS_Store

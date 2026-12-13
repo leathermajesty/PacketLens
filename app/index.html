@@ -21,14 +21,27 @@
       </svg>
       PacketLens <small>network forensics</small>
     </div>
+    <nav class="toolbar" id="toolbar" aria-label="Workspace">
+      <button data-ws="topology" hidden>Topology</button>
+      <button data-ws="split" hidden>Split</button>
+      <button data-ws="packets" hidden>Packets</button>
+      <button data-ws="overview" hidden>Overview</button>
+      <div class="menu-wrap">
+        <button id="tools-btn" aria-haspopup="menu" aria-expanded="false">Tools ▾</button>
+        <div class="menu" id="tools-menu" role="menu" hidden>
+          <button role="menuitem" data-tool="conversations" data-needs-capture hidden>Conversations &amp; flows</button>
+          <button role="menuitem" data-tool="devices" data-needs-capture hidden>Device list</button>
+          <button role="menuitem" data-tool="capture" data-needs-capture hidden>Capture file details</button>
+          <button role="menuitem" data-tool="settings">Settings</button>
+        </div>
+      </div>
+    </nav>
     <div class="capture-chip" id="capture-chip" hidden></div>
     <div class="spacer"></div>
-    <span class="badge privacy" title="Captures are analysed in this browser tab. Nothing is uploaded.">Local only · nothing uploaded</span>
+    <span class="badge privacy" title="Captures are analysed in this browser tab. Nothing is uploaded.">Local only</span>
     <button class="btn" id="open-btn">Open capture…</button>
     <input type="file" id="file-input" accept=".pcap,.pcapng,.cap,.dmp,application/vnd.tcpdump.pcap" hidden>
   </header>
-
-  <nav class="nav" id="nav" aria-label="Sections"></nav>
 
   <main id="main" tabindex="-1">
     <section class="view" id="view-welcome">
@@ -73,14 +86,17 @@
         <button class="btn" id="error-back">Choose another file</button>
       </div>
     </section>
+    <section class="workspace" id="view-workspace" data-ws="topology" hidden>
+      <div class="ws-graph" id="ws-graph"></div>
+      <div class="ws-split" id="ws-split" role="separator" aria-orientation="vertical" title="Drag to resize"></div>
+      <div class="ws-packets" id="ws-packets"></div>
+    </section>
     <section class="view" id="view-overview" hidden></section>
-    <section class="view fill" id="view-topology" hidden></section>
-    <section class="view fill" id="view-packets" hidden></section>
-    <section class="view" id="view-conversations" hidden></section>
-    <section class="view" id="view-devices" hidden></section>
-    <section class="view" id="view-settings" hidden></section>
-    <section class="view" id="view-planned" hidden></section>
   </main>
+  <dialog class="dlg" id="dlg">
+    <div class="dlg-head"><h2 id="dlg-title"></h2><button class="btn small" id="dlg-close" aria-label="Close">✕</button></div>
+    <div class="dlg-body" id="dlg-body"></div>
+  </dialog>
   <div class="drop-overlay" id="drop-overlay" hidden>Drop the capture to analyse it locally</div>
   <div class="tip" id="tip" hidden></div>
 </body>
