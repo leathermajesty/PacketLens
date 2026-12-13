@@ -1,13 +1,89 @@
 # PacketLens
 
-A small network packet analyzer, built step by step to learn how devices join a Wi-Fi network
-and, later, to spot attacks on it.
+> Wireshark shows you the packets. PacketLens helps you understand the story behind them.
 
-A live dashboard showing your Wi-Fi network, the devices already on it, a topology map that
-adds a new device the moment the router gives it an IP address (and fades it out when it
-leaves), a details panel for every device, and a Wireshark-style live packet table.
+PacketLens is a privacy-first network forensics tool that runs entirely in your browser. Open a
+PCAP or PCAPNG file and get an overview of the capture, a logical map of who talked to whom,
+a fast packet table with details and hex, conversations and flows, and device profiles.
+Everything links back to the packets it came from, and every conclusion says whether it was
+**observed** in a packet or **inferred**.
 
-## Quick start (macOS)
+**Your capture never leaves your computer.** The file is read and analysed in a Web Worker
+inside the browser tab. There is no server-side processing, no upload, no analytics, and the
+page's Content-Security-Policy blocks network requests to other sites.
+
+It also still contains the original **live mode** (macOS, Python): a live Wi-Fi dashboard that
+watches devices join and leave. See [Live mode](#live-mode-macos-python) below.
+
+## Analyzer (browser)
+
+### Run it locally
+
+It's a static site with no build step and no dependencies. Any static file server works; it
+needs to be served over http(s) (not opened as a file) because it uses a module Web Worker:
+
+```bash
+python3 -m http.server 8090 --bind 127.0.0.1 --directory app
+```
+
+Then open <http://127.0.0.1:8090/>, drop a capture on the page (or choose one), or click
+*Open the synthetic sample*. Deployment to GitHub Pages / Cloudflare Pages:
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+### What Phase 1 does
+
+| View | What you get |
+|---|---|
+| Overview | packets, bytes, time span, devices, addresses, conversations, flows; traffic over time; protocol distribution; top talkers; internal vs external traffic and *how* "internal" was decided; capture file facts with the SHA-256; a capture-quality list (snapped, malformed, unsupported or undecoded packets, gaps, drops) |
+| Network topology | a logical communication graph: devices, external hosts and grouped multicast/broadcast; line thickness = bytes; drag, pan, zoom; click a node or line for details and evidence |
+| Packets | a virtualised table that stays fast at millions of packets, a filter language (`dns`, `ip==192.0.2.0/24`, `tcp and port 443 and not syn`, `name~example.com`, `flow==12`, ...), and packet details with a layer tree linked to the hex dump |
+| Conversations | IP conversations and transport flows with client/server direction and TCP handshake state |
+| Device profiles | each MAC with its IP addresses, names, roles and type hint, every item tagged observed/inferred with a link to its packet |
+
+**Formats:** PCAP (µs and ns, both byte orders) and PCAPNG (multiple interfaces and link types,
+`if_tsresol`/`if_tsoffset`, comments, statistics). **Link layers:** Ethernet (+802.1Q / QinQ),
+Linux cooked SLL and SLL2, BSD loopback, raw IPv4/IPv6. **Protocols:** ARP, IPv4, IPv6 with
+extension headers, TCP, UDP, ICMP, ICMPv6 with NDP, DNS, mDNS, LLMNR, DHCP, HTTP/1.x, TLS
+handshake metadata (version, SNI, ALPN, cipher; nothing is decrypted), QUIC long-header
+metadata, SSH banners. Anything else is shown as *not supported* or *recognised but not
+decoded*, never guessed. Protocol names that come only from a port number are marked `*`.
+
+**Measured performance** (Node 24, Apple M1, see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
+1 million packets (432 MB) analysed in 6.7 s, with about 130 MB of index memory.
+
+The other sections in the sidebar (Time Machine, Threat Detection, Investigation, Compare,
+Protocol Journeys, Privacy, Capture Visibility, Reports, Labs) are **planned, not built**.
+Their pages say so. The plan is in [ROADMAP.md](ROADMAP.md) and the design in
+[ARCHITECTURE.md](ARCHITECTURE.md).
+
+### Tests
+
+```bash
+node --test 'tests/js/*.test.mjs'
+```
+
+The decoders are checked packet by packet against two independent tools: scapy (the expected
+values in `tests/fixtures/expected.json`, written by `tools/make_fixtures.py`) and tcpdump:
+
+```bash
+node tools/crosscheck_tcpdump.mjs tests/fixtures/protocols.pcap samples/demo.pcap
+```
+
+Benchmark: `node --expose-gc tools/bench.mjs`.
+
+Captures in this repository are synthetic and use documentation addresses only
+(RFC 5737 / RFC 3849 / RFC 7042).
+
+---
+
+## Live mode (macOS, Python)
+
+The original tool: a live dashboard showing your Wi-Fi network, the devices already on it, a
+topology map that adds a new device the moment the router gives it an IP address (and fades
+it out when it leaves), a details panel for every device, and a Wireshark-style live packet
+table.
+
+### Quick start (macOS)
 
 ```bash
 python3 -m venv .venv
@@ -25,7 +101,7 @@ The dashboard opens at <http://127.0.0.1:8000/>. It only listens on your own mac
 Live capture needs access to `/dev/bpf*`. If you get a permission error, install Wireshark
 (its *ChmodBPF* helper grants access) or run with `sudo`.
 
-### Options
+#### Options
 
 | Option | What it does |
 |---|---|
@@ -39,7 +115,7 @@ Live capture needs access to `/dev/bpf*`. If you get a permission error, install
 | `--speed 5` | Replay 5x faster |
 | `--port 8000` | Dashboard port |
 
-## How it works
+### How it works
 
 ```
                                 ┌─► device tracker ──┐
@@ -48,7 +124,7 @@ Wi-Fi (en0) ──► sniffer (scapy) ┤   (ARP + DHCP)     ├─► local web
                                     (last 2,000)                              packets, details
 ```
 
-### Reading the dashboard
+#### Reading the dashboard
 
 - **Top bar:** devices online / idle / offline / joined, the number of alerts, and packets per
   second. Click a number to filter the device list (or the activity log, for alerts).
@@ -70,7 +146,7 @@ Wi-Fi (en0) ──► sniffer (scapy) ┤   (ARP + DHCP)     ├─► local web
 the ARP scan and the check-ins send packets to everyone's devices. Subnets bigger than /22 are
 never scanned anyway.
 
-### The live packet table
+#### The live packet table
 
 Every captured packet gets a row, like Wireshark's packet list:
 
@@ -95,7 +171,7 @@ an unusual port shows as plain TCP/UDP. Wireshark does deeper detection.
 **Try the demo:** run `--demo`, click the `POST /login` HTTP packet, and read the password in
 the payload. That's why router admin pages (and everything else) should use HTTPS.
 
-### Traffic on the topology
+#### Traffic on the topology
 
 - **Links flash** the moment a device sends or receives a packet. Devices folded into the
   bubble flash the bubble's link, so you can see the crowd chattering without unfolding it.
@@ -121,14 +197,14 @@ What your Mac can and can't see on Wi-Fi, which explains the numbers:
 So in the demo, the iPad streaming to the TV draws a curve; on your real Wi-Fi you'd only see
 that in monitor mode (Step 6). Rates and bytes for other devices are a floor, not the truth.
 
-### Finding devices that are already connected
+#### Finding devices that are already connected
 
 1. **ARP cache:** devices your Mac has recently talked to (`arp -an`). Passive.
 2. **ARP scan:** an ARP "who has 192.168.1.x?" for every address in the subnet. Every
    connected device must answer, because that's how Ethernet/Wi-Fi delivers packets to it.
 3. **ARP traffic:** any device that sends an ARP while we're listening.
 
-### Detecting a new device joining (the DHCP "DORA" exchange)
+#### Detecting a new device joining (the DHCP "DORA" exchange)
 
 After a device connects to Wi-Fi (the WPA2 password handshake), it asks the router for an IP:
 
@@ -150,7 +226,7 @@ anything other than your router, PacketLens warns about a **possible rogue DHCP 
 every 5 minutes per server, not once per packet). On big networks this is often a second,
 legitimate DHCP server - telling the two apart is a Step 7 job.
 
-### Detecting a device leaving
+#### Detecting a device leaving
 
 When a device disconnects, it usually **doesn't announce it**. Phones that walk out of range,
 laptops that sleep, or devices that switch Wi-Fi off simply go quiet:
@@ -191,7 +267,7 @@ never reach us. Any packet from an offline device brings it straight back online
 It's a strong guess, not a certainty: a phone in deep sleep can occasionally miss a check-in.
 Only monitor mode sees the actual "goodbye" frame.
 
-### Try it
+#### Try it
 
 1. Run `.venv/bin/python -m packetlens`.
 2. On your phone: Settings → Wi-Fi → *Forget this network*, then reconnect with the password.
@@ -202,7 +278,7 @@ Only monitor mode sees the actual "goodbye" frame.
 To see the same packets in Wireshark, use the display filter `dhcp || arp`. The demo capture is
 in `samples/demo.pcap` (regenerate it with `.venv/bin/python -m packetlens.demo`).
 
-### Device details
+#### Device details
 
 Click a device in the list or on the topology to see what PacketLens knows about it:
 
@@ -228,7 +304,7 @@ Why are the packet counts so low? On Wi-Fi your Mac only receives broadcasts, mu
 traffic addressed to it. Other devices' private traffic, like their web browsing, is never
 delivered to you (unlike an old Ethernet hub). Monitor mode (Step 6) captures more of the air.
 
-### Things you'll notice
+#### Things you'll notice
 
 - **"private MAC"**: phones use a random MAC per Wi-Fi network (the "locally administered" bit
   is set), so the same phone looks different on different networks.
@@ -237,7 +313,7 @@ delivered to you (unlike an old Ethernet hub). Monitor mode (Step 6) captures mo
 - **Personal hotspot:** the phone becomes the router (172.20.10.x) and may not forward other
   clients' broadcasts to you, so joins can be harder to see than on a home router.
 
-### Spotting a network scan (nmap and friends)
+#### Spotting a network scan (nmap and friends)
 
 Ordinary devices talk to a handful of hosts and ports. A scanner touches *many* of them in
 a short time, and most of its attempts fail. PacketLens keeps a one-minute sliding window per
@@ -276,9 +352,12 @@ local network is an ARP sweep, so a scanner is usually caught at that first step
 `nmap -sn 192.168.1.0/24` (an ARP sweep), then `nmap <this Mac's IP>` (a port scan), and watch
 the device turn red. The demo (`--demo`) shows the Lab-Laptop doing both.
 
-## Project layout
+### Project layout
 
 ```
+app/            the browser analyzer, a static site: js/core = engine, js/ui = views
+docs/           benchmarks, deployment
+tools/          fixture generator, tcpdump cross-check, benchmark
 packetlens/
   __main__.py   command line, starts everything
   netinfo.py    interface, IP/MAC, router, Wi-Fi details (macOS tools)
@@ -292,17 +371,20 @@ packetlens/
   server.py     local web server + live updates
   demo.py       made-up example network
   web/          dashboard (HTML, CSS, JS - no internet needed)
-tests/          unit tests (device tracker, packet decoding, traffic stats, scan detection)
-samples/        demo capture
+tests/          Python tests for live mode; tests/js and tests/fixtures for the analyzer
+samples/        synthetic demo capture (also copied to app/samples/)
 ```
 
-Run the tests:
+Run the live-mode tests:
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-## Roadmap
+### Live-mode roadmap
+
+Live mode is kept working as it is. Step 6 and the rest of Step 7 now continue as offline
+detections in the analyzer (ROADMAP.md, Phase 3).
 
 - [x] **Step 1:** Wi-Fi info, existing devices, live topology, new device on DHCP IP assignment
 - [x] **Step 2:** live packet table beside the topology, packet details + hex dump, filter

@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- Privacy: no third-party code, and the page may only talk to its own origin. Captures are
+       read with the File API and never sent anywhere; this policy blocks it even by mistake. -->
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>PacketLens: visual network forensics in your browser</title>
+  <link rel="stylesheet" href="css/app.css">
+  <link rel="icon" href="data:,">
+  <script type="module" src="js/main.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+        <circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/><path d="M7 10.5h2l1-2 1.5 4 1-2H14"/>
+      </svg>
+      PacketLens <small>network forensics</small>
+    </div>
+    <div class="capture-chip" id="capture-chip" hidden></div>
+    <div class="spacer"></div>
+    <span class="badge privacy" title="Captures are analysed in this browser tab. Nothing is uploaded.">Local only · nothing uploaded</span>
+    <button class="btn" id="open-btn">Open capture…</button>
+    <input type="file" id="file-input" accept=".pcap,.pcapng,.cap,.dmp,application/vnd.tcpdump.pcap" hidden>
+  </header>
+
+  <nav class="nav" id="nav" aria-label="Sections"></nav>
+
+  <main id="main" tabindex="-1">
+    <section class="view" id="view-welcome">
+      <div class="welcome">
+        <h1>What happened on this network?</h1>
+        <p class="tag">Wireshark shows you the packets. PacketLens helps you understand the story behind them.</p>
+        <div class="dropzone" id="dropzone">
+          <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true" class="faint">
+            <path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>
+          </svg>
+          <strong>Drop a PCAP or PCAPNG file here</strong>
+          <p>or</p>
+          <div>
+            <button class="btn primary" id="choose-btn">Choose a capture file</button>
+            <button class="btn" id="sample-btn" title="A small synthetic capture made for PacketLens (documentation addresses, no real data)">Open the synthetic sample</button>
+          </div>
+          <p class="faint">Supports PCAP (µs / ns, both byte orders) and PCAPNG. Ethernet, Linux cooked, loopback and raw IP links.</p>
+        </div>
+        <div class="privacy-note">
+          <strong>Your capture never leaves this computer.</strong>
+          <ul>
+            <li>The file is read and analysed inside this browser tab, in a background worker.</li>
+            <li>There is no upload and no server-side analysis. The page's security policy blocks network requests to other sites.</li>
+            <li>The original file is only read, never modified. Its SHA-256 is shown so you can prove that later.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+    <section class="view" id="view-progress" hidden>
+      <div class="progress">
+        <h2 id="progress-title">Analysing…</h2>
+        <div class="bar"><div id="progress-bar"></div></div>
+        <div class="muted" id="progress-text">Starting</div>
+        <p><button class="btn" id="cancel-btn">Cancel</button></p>
+      </div>
+    </section>
+    <section class="view" id="view-error" hidden>
+      <div class="error-box">
+        <h2>This file couldn't be analysed</h2>
+        <p id="error-text"></p>
+        <p class="muted" id="error-offset"></p>
+        <button class="btn" id="error-back">Choose another file</button>
+      </div>
+    </section>
+    <section class="view" id="view-overview" hidden></section>
+    <section class="view fill" id="view-topology" hidden></section>
+    <section class="view fill" id="view-packets" hidden></section>
+    <section class="view" id="view-conversations" hidden></section>
+    <section class="view" id="view-devices" hidden></section>
+    <section class="view" id="view-settings" hidden></section>
+    <section class="view" id="view-planned" hidden></section>
+  </main>
+  <div class="drop-overlay" id="drop-overlay" hidden>Drop the capture to analyse it locally</div>
+  <div class="tip" id="tip" hidden></div>
+</body>
+</html>
