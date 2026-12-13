@@ -11,8 +11,12 @@ const MAX_SPACER = 8_000_000;   // browsers cap element heights; past this, scro
 const COLS = ["No.", "Time (s)", "Source", "Destination", "Protocol", "Length", "Info"];
 const FLAGGED = 2 | 1 | 4;       // malformed, truncated, unsupported
 
-export function createPacketsView(root, { request, onFilterApplied, onSelect }) {
-  const state = { total: 0, gen: 0, pages: new Map(), selPos: -1, selNo: null, filter: "", detailNo: null };
+export function createPacketsView(root, { request, onFilterApplied, onSelect, onChipRemoved }) {
+  const state = { total: 0, gen: 0, pages: new Map(), selPos: -1, selNo: null, filter: "", applied: null, detailNo: null };
+  // Context chips (graph selection, time range) are ANDed with the typed filter; the typed
+  // filter itself is never rewritten by them.
+  const chips = new Map();      // key -> { expr, label }
+  const chipBar = el("div", { class: "chips", "aria-label": "Also filtered by" });
 
   const input = el("input", { type: "text", spellcheck: "false", autocomplete: "off", "aria-label": "Packet filter",
     placeholder: "Filter: dns · tcp and port 443 · ip==192.168.1.10 · name~example · syn and not ack · malformed" });
@@ -35,6 +39,7 @@ export function createPacketsView(root, { request, onFilterApplied, onSelect }) 
   const detail = el("div", { class: "detail" }, tree, hex);
   fill(root,
     el("div", { class: "filterbar" }, input, helpBtn, clearBtn, msg),
+    chipBar,
     help,
     el("div", { class: "split" }, vt, splitter, detail),
   );
@@ -47,23 +52,46 @@ export function createPacketsView(root, { request, onFilterApplied, onSelect }) 
     if (e.key === "Escape") setFilter("");
   });
 
+  function combined(manual) {
+    const parts = [manual.trim(), ...[...chips.values()].map((c) => c.expr)].filter(Boolean);
+    return parts.length <= 1 ? (parts[0] || "") : parts.map((x) => `(${x})`).join(" and ");
+  }
+  let applySeq = 0;
   async function apply(expr) {
-    if (expr === state.filter && state.total) return;
-    const res = await request("filter", { expr });
+    const full = combined(expr);
+    if (expr === state.filter && full === state.applied && state.total) return;
+    const my = ++applySeq;
+    const res = await request("filter", { expr: full });
+    if (my !== applySeq) return;          // a newer filter was applied meanwhile
     if (res.error) {
       input.classList.add("invalid"); input.classList.remove("valid");
       msg.className = "filter-msg err";
-      msg.textContent = `${res.error} (at character ${res.pos + 1})`;
+      msg.textContent = `${res.error} (at character ${res.pos + 1 - (chips.size && expr.trim() ? 1 : 0)})`;
       return;
     }
     state.filter = expr;
+    state.applied = full;
     input.classList.toggle("valid", !!expr.trim());
     input.classList.remove("invalid");
     msg.className = "filter-msg";
-    msg.textContent = expr.trim() ? `${fmtNum(res.count)} matching packets` : `${fmtNum(res.count)} packets`;
+    msg.textContent = full.trim() ? `${fmtNum(res.count)} matching packets` : `${fmtNum(res.count)} packets`;
     reset(res.count);
     onFilterApplied?.(expr);
   }
+  function renderChips() {
+    fill(chipBar, [...chips].map(([key, c]) => el("span", { class: "chip", title: c.expr },
+      c.label, el("button", { "aria-label": `Remove filter: ${c.label}`, onclick: () => { setChip(key, null); onChipRemoved?.(key); } }, "✕"))));
+    chipBar.hidden = !chips.size;
+  }
+  /** Add / replace / remove (expr = null) a context filter chip, then re-apply. */
+  function setChip(key, expr, label) {
+    const cur = chips.get(key);
+    if (!expr) { if (!cur) return; chips.delete(key); }
+    else { if (cur && cur.expr === expr) return; chips.set(key, { expr, label: label || expr }); }
+    renderChips();
+    return apply(state.filter ?? input.value);
+  }
+  renderChips();
 
   function setFilter(expr) {
     input.value = expr;
@@ -184,9 +212,17 @@ export function createPacketsView(root, { request, onFilterApplied, onSelect }) 
     onSelect?.(no);
   }
 
-  /** Scroll to and select packet `no`, clearing the filter if it hides that packet. */
+  /** Scroll to and select packet `no`. If filters hide it: drop the context chips first, and
+   *  only then the typed filter. */
   async function locate(no, allowClear = true) {
     let { pos } = await request("position", { no });
+    if (pos < 0 && allowClear && chips.size) {
+      const keys = [...chips.keys()];
+      chips.clear(); renderChips();
+      await apply(state.filter ?? "");
+      for (const k of keys) onChipRemoved?.(k);
+      ({ pos } = await request("position", { no }));
+    }
     if (pos < 0 && allowClear && state.filter) {
       await setFilter("");
       ({ pos } = await request("position", { no }));
@@ -239,8 +275,9 @@ export function createPacketsView(root, { request, onFilterApplied, onSelect }) 
   });
 
   return {
-    setFilter, locate,
-    async load() { input.value = ""; state.filter = null; state.selNo = null; state.detailNo = null; await apply(""); },
+    setFilter, locate, setChip,
+    async load() { input.value = ""; chips.clear(); renderChips(); state.filter = null; state.applied = null; state.selNo = null; state.detailNo = null; await apply(""); },
+    get selected() { return state.selNo; },
     focusFilter() { input.focus(); input.select(); },
     get filter() { return state.filter || ""; },
     refresh() { render(); },

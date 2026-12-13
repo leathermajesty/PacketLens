@@ -49,14 +49,83 @@ that used to bypass the old topology budget). Default limits: 150 local, 50 exte
 capture (33 MB) reached the packet table 0.9 s after the file was chosen and a fully laid-out
 3D topology 3.2 s after; main-thread JS heap afterwards was 57 MB (the index lives in the worker).
 
+## Time Machine
+
+`node --expose-gc tools/bench_timeline.mjs` (Node 24.13.1, Apple M1, 8 GB, 2026-12-13), with
+the 200,000-packet scan limit per batch. Raw-IP synthetic captures (documentation and private
+addresses); the 3-day capture has five 12-hour silent gaps; the out-of-order one has 10 % of
+packets up to 200 ms early. Random positions; batch windows are what the player asks for
+(2 s of wall time × speed).
+
+| Capture | Packets | Span | In order | Index build | Index size | Heap Δ | Seek med / p95 | Events |
+|---|---:|---:|:-:|---:|---:|---:|---:|---:|
+| 10k | 10,000 | 3 s | yes | 2.02 ms | 0.18 MB (17.5 B/pkt) | 0.2 MB | 0.17 / 0.67 µs | 9,996 |
+| 170k | 170,000 | 46 s | yes | 21 ms | 2.91 MB (17.1 B/pkt) | 2.9 MB | 0.21 / 0.58 µs | 169,912 |
+| 1M | 1,000,000 | 270 s | yes | 132 ms | 17.02 MB (17.0 B/pkt) | 17.0 MB | 0.37 / 0.71 µs | 998,215 |
+| 3 days, idle gaps | 200,000 | 3.00 d | yes | 47 ms | 3.41 MB (17.1 B/pkt) | 3.4 MB | 0.083 / 0.12 µs | 199,796 |
+| 10% out of order | 170,000 | 46 s | no | 44 ms | 2.91 MB (17.1 B/pkt) | 2.9 MB | 0.58 / 1.21 µs | 169,917 |
+
+| Capture | Histogram whole (800 bins) | 1% zoom | cached | DNS-filtered whole | Event lookup med / p95 | Idle gaps ≥ 1 h |
+|---|---:|---:|---:|---:|---:|---:|
+| 10k | 0.82 ms | 0.037 ms | 0.009 ms | 0.72 ms | 0.21 / 0.67 µs | 0 (0.27 ms) |
+| 170k | 15 ms | 0.043 ms | 0.003 ms | 6.09 ms | 0.25 / 0.58 µs | 0 (0.82 ms) |
+| 1M | 62 ms | 1.62 ms | 0.018 ms | 63 ms | 0.54 / 1.87 µs | 0 (38 ms) |
+| 3 days, idle gaps | 20 ms | 0.051 ms | 0.003 ms | 22 ms | 0.13 / 0.17 µs | 6 (1.93 ms) |
+| 10% out of order | 14 ms | 0.076 ms | 0.007 ms | 6.44 ms | 0.33 / 1.04 µs | 0 (6.56 ms) |
+
+| Capture | Batch 1× (2 s) med / max | 10× (20 s) med / max | 100× (200 s) med / max | Max kept / mode at 100× | Window graph 1% / 10% / full |
+|---|---:|---:|---:|---:|---:|
+| 10k | 1.02 / 3.18 ms | 0.59 / 1.45 ms | 0.76 / 1.98 ms | 9793 / aggregate | 1.17 / 1.02 / 4.75 ms |
+| 170k | 1.25 / 3.43 ms | 12 / 15 ms | 14 / 25 ms | 166150 / aggregate | 2.37 / 4.08 / 33 ms |
+| 1M | 1.47 / 6.23 ms | 10 / 15 ms | 30 / 37 ms | 199824 / aggregate | 4.90 / 20 / 121 ms |
+| 3 days, idle gaps | 0.000 / 0.004 ms | 0.000 / 0.002 ms | 0.000 / 0.002 ms | 0 / packets | 0.37 / 0.27 / 38 ms |
+| 10% out of order | 1.37 / 3.79 ms | 12 / 215 ms | 14 / 28 ms | 165103 / aggregate | 3.44 / 6.26 / 30 ms |
+
+- **Index size** is the extra memory for the timeline: about 17 bytes per packet (sorted order,
+  times and event positions), confirmed by the heap difference.
+- **Events** here are almost one per packet because every synthetic packet uses a new source
+  port (a new flow). The timeline therefore jumps to *new endpoints* by default.
+- **Batches at 100×** are capped by the 200k-packet scan limit (max kept 199,824 on 1M). Before
+  the limit, the 1M worst case was 602 ms; now 37 ms. The 215 ms maximum at 10× on the
+  out-of-order capture was a single outlier in 40 runs (the median is 12 ms), most likely
+  garbage collection.
+- **3-day capture batches** are near zero because most random positions fall in silent gaps.
+- `tests/js/timeline.test.mjs` checks that consecutive bounded batches on a 30,000-packet capture
+  (cut short more than 10 times) cover every packet exactly once.
+
+### In the browser (playback)
+
+The app's built-in browser pane (Chromium), same machine, window 1280 × 800 and visible. Frame
+rates were counted with `requestAnimationFrame` over 3 s of playback, starting 5 s into the
+capture. *Accounting* checks `packets = kept + no endpoint + same node + filtered` and
+`kept = drawn + hidden + not animated`.
+
+| Capture | Open (to topology) | Speed | 2D fps | 3D fps | Worst frame | Max particles in flight | Not animated | Accounting |
+|---|---:|---:|---:|---:|---:|---:|---:|:-:|
+| sample, 191 packets | – | 1× | 60.5 | – | 27 ms | 12 | 0 | yes |
+| 170,000 packets, 33 MB | 1.2 s | 1× | 60.7 | – | 18 ms | 1,432 | 0 | yes |
+| | | 10× | 60.3 | – | 27 ms | 3,000 | 312 | yes |
+| | | 100× | 60.3 | – | 18 ms | 3,000 | 6,500 | yes |
+| 1,000,000 packets, 204 MB | 6.0 s | 1× | 60.3 | 60.3 | 19 ms | 1,112 | 0 | yes |
+| | | 10× | 60.3 | 60.3 | 17 ms | 2,719 | 0 | yes |
+| | | 100× | 60.3 | 60.3 | 18 ms | 3,000 | 26,948 | yes |
+
+With the 3D render loop running (pointer moving over the view) at 10× on 1M: 60.0 fps.
+The display refresh rate is 60 Hz, so 60 fps is the ceiling.
+
+Round trips to the worker during 1M-packet playback, measured at the message level:
+seek (packets processed) median 0.5 ms, max 37 ms (n = 44); histogram zoom median 8.6 ms,
+max 17.7 ms (n = 10); 100× batch median 45 ms, max 177 ms (n = 5). Switching to *Active in
+window* rebuilt the window graph in 42–120 ms.
+
 ## Not measured yet
 
-- **Rendering frame rates** (3D orbit, 2D pan/zoom). The test browser pane throttles animation
-  frames, so its numbers would be wrong; this needs a normal browser window and a profiler.
-
-- **In-browser analysis at 1M+ packets.** Only the 170k load above was timed in a browser.
+- **Other browsers and slower machines.** All frame rates are from Chromium on an M1.
+- **The embedded pane when hidden.** When it's behind another tab, the browser throttles
+  animation frames to about 1 per second (measured with an empty loop), so playback crawls.
+  That's the browser's background throttling, not the app.
 - **Real-world traffic mixes.** Captures dominated by many short flows (scans, DNS floods) create
-  more flow records per packet than the mix above.
+  more flow records per packet than the mixes above.
 - **Captures above ~3 million packets.** The default limit is 3,000,000 indexed packets
   (Settings → Maximum packets). Above the limit analysis stops with a visible notice.
 

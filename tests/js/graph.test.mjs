@@ -140,3 +140,17 @@ test("layout: deterministic, finite, no overlaps, pinned nodes stay put", () => 
     for (let k = dims; k < p1.length; k++) assert.equal(p3[k], p1[k]);
   }
 });
+
+test("expansion can't exceed the hard rendering cap", async () => {
+  const records = [];
+  for (let k = 0; k < 300; k++) records.push(pcapRecord(udpFrame({ src: [10, 0, k >> 8, k & 255], dst: [10, 1, 0, 1], dport: 9 }).subarray(14)));
+  const { an: raw } = await analyzeBlob(bytesBlob(pcapHeader({ linktype: 101 }), ...records));
+  const limits = { maxLocal: 10, maxExternal: 5, expandStep: 50, maxTotal: 60 };
+  const m = graphMapping(raw, { limits, expanded: { "g:local": 999 } });
+  assert.equal(m.shown.local, 60, "10 configured + 50 granted, then the cap");
+  assert.ok(m.atCap);
+  const g = buildGraph(raw, { mapping: m });
+  assert.ok(g.nodes.filter((n) => n.kind !== "group").length <= 60);
+  assert.equal(g.stats.members["g:local"], 301 - 60);
+  assert.equal(g.edges.reduce((s, e) => s + e.pkts, 0) + g.stats.selfPkts + g.stats.unplacedPkts, 300, "still nothing lost");
+});

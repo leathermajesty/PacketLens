@@ -7,6 +7,7 @@
 //   len>1000  no>=100  no<200   frame length and packet number (frame.len, frame.number)
 //   flow==12  conv==3           a flow or conversation from the Conversations view
 //   node==d3  node==g:ext       a node of the communication graph (source or destination)
+//   time>=12.5 and time<20      seconds since the first timed packet
 //   name~example.com            DNS name, TLS SNI, HTTP host, DHCP host name (contains)
 //   syn  rst  fin  ack          TCP flags present
 //   malformed truncated unsupported broadcast multicast byport
@@ -35,7 +36,8 @@ const FIELD_ALIASES = {
   "port": "port", "tcp.port": "port", "udp.port": "port", "sport": "sport", "tcp.srcport": "sport", "udp.srcport": "sport",
   "dport": "dport", "tcp.dstport": "dport", "udp.dstport": "dport",
   "len": "len", "frame.len": "len", "no": "no", "frame.number": "no", "frame": "no",
-  "flow": "flow", "conv": "conv", "name": "name", "proto": "proto", "protocol": "proto", "node": "node",
+  "flow": "flow", "conv": "conv", "name": "name", "proto": "proto", "protocol": "proto", "node": "node", "node.src": "node.src", "node.dst": "node.dst", "proto.top": "proto.top",
+  "time": "time", "frame.time_relative": "time",
 };
 const MAC_RE = /^[0-9a-f]{2}([:-][0-9a-f]{2}){5}$/i;
 
@@ -100,13 +102,15 @@ export function compileFilter(expr, an) {
     const v = tok.v;
     const neg = op === "!=";
     const wrap = (fn) => (neg ? (i) => !fn(i) : fn);
-    if (f === "node") {
+    if (f === "node" || f === "node.src" || f === "node.dst") {
       // A node of the communication graph (device, address or group), using the worker's current
       // graph mapping: matches packets whose source or destination is drawn as that node.
       if (op !== "==" && op !== "!=") throw new FilterError("node supports == and != only", tok.pos);
       const m = an.graphMap;
       const k = m?.index.get(v);
       if (k === undefined) throw new FilterError(`"${v}" isn't a node of the current graph`, tok.pos);
+      if (f === "node.src") return wrap((i) => srcNode(an, m, i) === k);
+      if (f === "node.dst") return wrap((i) => dstNode(an, m, i) === k);
       return wrap((i) => srcNode(an, m, i) === k || dstNode(an, m, i) === k);
     }
     if (f.startsWith("ip")) {
@@ -134,6 +138,12 @@ export function compileFilter(expr, an) {
       if (f === "mac.dst") return wrap((i) => c.dstD[i] >= 0 && set[c.dstD[i]] === 1);
       return wrap((i) => (c.srcD[i] >= 0 && set[c.srcD[i]] === 1) || (c.dstD[i] >= 0 && set[c.dstD[i]] === 1));
     }
+    if (f === "proto.top") {      // exactly the decoded (top) protocol shown in the table, no layers
+      if (op !== "==" && op !== "!=") throw new FilterError("Use proto.top==NAME", tok.pos);
+      const want = v.toLowerCase();
+      const set = strSet((s) => s.toLowerCase() === want);
+      return wrap((i) => set[c.proto[i]] === 1);
+    }
     if (f === "name" || f === "proto") {
       const want = v.toLowerCase();
       if (f === "proto") {
@@ -146,6 +156,13 @@ export function compileFilter(expr, an) {
       return wrap((i) => c.note[i] >= 0 && set[c.note[i]] === 1);
     }
     if (op === "~") throw new FilterError(`"~" (contains) only works with name`, tok.pos);
+    if (f === "time") {
+      // Seconds since the first timed packet (decimals allowed). Packets without a timestamp
+      // match no time comparison except !=.
+      if (!/^-?\d+(\.\d+)?$/.test(v)) throw new FilterError(`Expected seconds for time, like time>=12.5`, tok.pos);
+      const x = Number(v);
+      return (i) => { const t = an.relTime(i); return Number.isNaN(t) ? op === "!=" : cmp(op, t, x); };
+    }
     const n = num(tok, f);
     if (f === "port") return op === "!=" ? (i) => c.sport[i] !== n && c.dport[i] !== n : (i) => cmp(op, c.sport[i], n) || cmp(op, c.dport[i], n);
     if (f === "sport") return (i) => (c.layers[i] & (LAYER.tcp | LAYER.udp)) !== 0 && cmp(op, c.sport[i], n);
@@ -212,7 +229,7 @@ export function compileFilter(expr, an) {
     if (fname && nxt && nxt.t === "word" && !isWord(nxt, "and", "or", "not")) {
       const ok = fname.startsWith("ip") ? cidrMatcher(nxt.v) !== null
         : fname.startsWith("mac") ? MAC_RE.test(nxt.v)
-        : ["name", "proto", "node"].includes(fname) ? true : /^\d+$/.test(nxt.v);
+        : ["name", "proto", "proto.top", "node", "node.src", "node.dst"].includes(fname) ? true : /^\d+$/.test(nxt.v);
       if (ok) { k++; return field(tok.v, fname === "name" ? "~" : "==", nxt); }
     }
     return bare(tok);

@@ -27,7 +27,7 @@ browser checks listed). UI that exists without working data behind it is not "do
 | Packet filter language (fields, CIDR, flags, states, names, boolean logic, error positions) | ✅ |
 | Virtualised packet table + packet details (layer tree linked to the hex dump, read on demand) | ✅ |
 | Overview: protocol distribution, traffic over time, top talkers, internal/external split, capture quality | ✅ |
-| Tests: 72 `node --test` tests (60 engine + 12 graph/layout): parser, byte order, PCAPNG options, malformed/random input, decoders, aggregation, filter, pipeline. Packet-by-packet cross-check against scapy (36 packets) and tcpdump (7 files) | ✅ |
+| Tests: 72 `node --test` tests at the end of the foundation and Phase 2 (60 engine + 12 graph/layout; now 99 with Phase 3A): parser, byte order, PCAPNG options, malformed/random input, decoders, aggregation, filter, pipeline. Packet-by-packet cross-check against scapy (36 packets) and tcpdump (7 files) | ✅ |
 | Benchmarks with real measurements ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)): 1M packets in 6.7 s, 126 MB | ✅ |
 | README, SECURITY, CONTRIBUTING, docs/DEPLOYMENT | ✅ |
 
@@ -56,7 +56,7 @@ browser checks listed). UI that exists without working data behind it is not "do
 | Device profiles moved into the node details panel ("Device profile & evidence") | ✅ |
 | Python live mode archived, unchanged and still tested, in [`legacy/`](legacy/README.md) | ✅ |
 
-## Redesign Phase 2: Topology (3D / 2D) and Split view 🟡
+## Redesign Phase 2: Topology (3D / 2D) and Split view ✅
 
 | Item | Status |
 |---|---|
@@ -77,30 +77,55 @@ browser checks listed). UI that exists without working data behind it is not "do
 | Keyboard-accessible node table ("List"); search results navigable with arrow keys | ✅ |
 | Split view: topology + packet table + details/hex, resizable divider | ✅ |
 | Synchronised selection: node / edge → `node==` filter on the table; packet → its two endpoints highlighted | ✅ |
-| Directional packet animations | ⬜ needs real packet timing: Phase 3 (no decorative particles) |
-| Time-range filter on the graph | ⬜ Phase 3 (the worker's graph query already accepts a time range; no UI yet) |
-| Collapsible timeline panel in Split | ⬜ Phase 3 |
+| Directional packet animations | ✅ Phase 3A |
+| Time-range filter on the graph | ✅ Phase 3A (range selection on the timeline; *Active in window* mode) |
+| Collapsible timeline panel in Split | ✅ Phase 3A |
 
-**Known limitations (Phase 2):**
-- The 3D library injects `<style>` elements; the CSP blocks them (by design) and the browser
-  logs a CSP message for each. The needed rules are in `app.css`.
-- In 3D, picking a node needs the pointer to have moved over it first (the library's hover
-  picking runs in its render loop, which is paused while idle). Keyboard users can use search
-  and the List table.
-- Rendering frame rates were not measured: the embedded test browser throttles animation
-  frames, so any number from it would be wrong. Layout and query timings are measured
-  ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
-- Device grouping beyond the limits is by traffic only; subnet-based grouping is not done yet.
+**Phase 2 limitations, now fixed in Phase 3A:** the 3D library's injected `<style>` elements
+no longer produce CSP errors (they're kept out of the document while the library loads; the
+CSP is unchanged); 3D picking works while the render loop is paused (own picking from
+projected positions); group expansion is capped at 1,000 drawn nodes; frame rates were
+measured (below). Still open: device grouping beyond the limits is by traffic only, not by
+subnet.
 
-## Redesign Phase 3: Time Machine ⬜
-A timeline under the topology (not a separate page): play/pause, rewind/fast-forward, step,
-seek, speed, zoomable histogram with selectable resolution, range selection, skip idle periods
-(showing the skipped duration) and jump to the next event. Real timestamps; packet numbers kept;
-out-of-order and missing timestamps handled and reported. Particles are observed packets or
-labelled aggregates, never decorative; high rates are aggregated.
-Worker: bounded time-range, histogram, playback-batch, node/edge-activity and seek queries over
-the existing typed arrays (no full index sent to the page). Playback, rendering and parsing
-stay separate.
+## Redesign Phase 3A: Network Time Machine ✅
+
+Checked end to end in the browser (synthetic sample, 170k- and 1M-packet captures, 2D and 3D)
+as well as by tests. Numbers: [docs/BENCHMARKS.md](docs/BENCHMARKS.md#time-machine).
+
+| Item | Status |
+|---|---|
+| Time index in the analysis worker: sorted order with ties in file order, packet numbers kept; out-of-order input sorted and reported; missing timestamps (PCAPNG Simple Packet Blocks) counted, listed, left off the timeline; binary-search seek; bounded range queries | ✅ |
+| Exact histograms at any resolution (≤ 4,000 bins), filtered by protocol / packet filter, cached | ✅ |
+| Timeline under the topology (Topology and Split, collapsible): play/pause (Space), restart, previous/next packet (steps through equal timestamps one by one), previous/next event (first observation of an endpoint; optionally new flows), speeds 0.5×–100×, go to a time (seconds, h:m:s or UTC date-time), zoom/pan histogram, drag to select a range | ✅ |
+| Skip idle stretches, with the real skipped duration and times shown | ✅ |
+| Read-outs: UTC timestamp, offset, elapsed / remaining, packets processed, and per-seek accounting (drawn, aggregated, hidden, not animated, no endpoint, filtered) | ✅ |
+| Captures of seconds, hours and days (microsecond precision kept across days) | ✅ |
+| Particles in 2D and 3D: recorded packets from source to destination node, coloured by decoded protocol, started at their timestamp; high volume as labelled `×N` aggregates with exact counts; bounded in flight with every packet counted | ✅ |
+| No relayout, no camera move and no node movement during playback | ✅ |
+| Modes: whole capture; active in a selected / trailing window; as first observed (labelled as first observation, not joining) | ✅ |
+| Click a particle: one packet opens in the table with details; an aggregate lists exactly its packets (`node.src`, `node.dst`, `proto.top`, `time`, `no` filter fields) | ✅ |
+| Sync: table selection moves the paused playhead; stepping selects the packet in the table and highlights it; graph selection and time range add chips to the table, the typed filter is never rewritten; protocol selection and typed filter also filter playback and the histogram | ✅ |
+| Stale async answers dropped (latest-only queries, buffer generations, mapping keys) | ✅ |
+| Capture replacement stops playback and drops everything in flight; leaving the topology pauses; WebGL context loss falls back to 2D while playing | ✅ |
+| Offline, visual replay only: nothing is transmitted or replayed onto a network | ✅ |
+
+**Known limitations (Phase 3A):**
+- At 10× and above on dense captures the screen is busy: thousands of aggregates. Counts are
+  exact, but individual particles are hard to pick out; use the protocol filter, a range or
+  a lower speed.
+- Particles travel for a fixed 900 ms of wall time, so their speed doesn't represent network
+  latency.
+- Event navigation ignores the packet filter; it's about first observations in the whole
+  capture.
+- When two particles of the same key are folded together under heavy load and the capture is
+  out of order, clicking the aggregate can list a few neighbouring packets of the same key.
+- In Split, the 2D view keeps its camera from the wider Topology view; press Fit.
+- Frame rates are from the app's built-in browser (Chromium) on one machine.
+
+## Redesign Phase 3B: Device Focus Mode ⬜
+Single click on a device animates into its neighbourhood (camera, enlarged focus node and
+partners, faded rest), double click opens the investigation details; works during playback.
 
 ## Redesign Phase 4: Findings and investigation ⬜
 Passive, offline detection (scans, ARP anomalies, unexpected DHCP servers, IP conflicts, failed

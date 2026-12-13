@@ -4,13 +4,18 @@
 // Data comes from the worker ("graph" query, bounded by explicit limits); positions come from
 // the layout worker and are fixed, so nothing moves unless the user drags it. Rendering happens
 // only when something changed (2D) or while the camera moves (3D); both stop when idle.
+//
+// Time Machine: packets are drawn as particles from source to destination node at the moment
+// the playback clock passes their recorded timestamp (core/player.js decides what and when; this
+// file only draws). Node positions and the camera never change because of playback.
 
 import { el, fill, fmtBytes, fmtNum, fmtDuration, plural, protoVar, cssVar, dataTable } from "./dom.js";
 import { deviceProfile } from "./views.js";
+import { latestOnly, STALE } from "../core/playback.js";
 
 const PREF_KEY = "packetlens.graph";
 
-export function createGraphView(root, { request, onSelect, onShowPackets, onPacket, openDialog, getLimits }) {
+export function createGraphView(root, { request, onSelect, onShowPackets, onPacket, openDialog, getLimits, onParticle, onQueryChange, getExpr }) {
   const prefs = loadPrefs();
   const st = {
     summary: null, graph: null, base: null,       // base = unfiltered graph (structure); graph = what's drawn (maybe filtered)
@@ -18,7 +23,10 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     pos: { 2: new Map(), 3: new Map() },          // node id -> [x, y, z]
     sel: null,                                    // {type: "node"|"edge", id} | {type: "packet", no, a, b}
     hover: null, mode: prefs.mode, gen: 0, layoutMs: null,
+    time: { mode: "all", t: 0, range: null, sig: "" },   // Time Machine: what the topology shows over time
   };
+  let player = null;           // set by setPlayer(); provides particles + progress()
+  const graphQ = latestOnly((body) => request("graph", body));
 
   // ------------------------------------------------------------------ DOM
   const stage = el("div", { class: "gv-stage" });
@@ -149,6 +157,8 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     const res = await request("graph", { limits: getLimits(), expanded: st.expanded, pinned: st.pinned });
     if (gen !== st.gen) return;
     st.base = res.graph;
+    st.mapKey = res.mapKey;
+    st.ids = res.ids;
     note.textContent = "Laying out…";
     await relayout();
     if (gen !== st.gen) return;
@@ -156,6 +166,7 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     renderPop();
     await mount();
     note.hidden = true;
+    onQueryChange?.();
   }
 
   async function relayout() {
@@ -185,23 +196,73 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     ids.forEach((nid, i) => { if (!known.has(nid)) known.set(nid, [out.pos[i * dims], out.pos[i * dims + 1], dims === 3 ? out.pos[i * dims + 2] : 0]); });
   }
 
-  /** Protocol filter → worker query with the same node ids; scope filter → hidden nodes. */
+  /** Protocol filter and time window → worker query with the same node ids (positions stay);
+   *  scope filter and progressive time → hidden nodes / edges, decided here. */
   async function applyFilters(redraw = true) {
-    if (st.protos.size) {
-      const res = await request("graph", { limits: getLimits(), expanded: st.expanded, pinned: st.pinned, protos: [...st.protos] });
-      st.graph = res.graph;
-    } else st.graph = st.base;
-    const g = st.graph;
+    const range = timeWindow();
+    let g = st.base;
+    if (st.protos.size || range) {
+      const res = await graphQ({ limits: getLimits(), expanded: st.expanded, pinned: st.pinned, protos: st.protos.size ? [...st.protos] : undefined, range: range || undefined });
+      if (res === STALE || !res.graph) return;
+      if (res.mapKey !== st.mapKey) return;       // built for an older mapping: a newer rebuild is on its way
+      g = res.graph;
+    }
+    st.graph = g;
     g.byId = new Map(g.nodes.map((n) => [n.id, n]));
     g.adj = new Map(g.nodes.map((n) => [n.id, []]));
     for (const e of g.edges) { g.adj.get(e.a).push(e); g.adj.get(e.b).push(e); }
-    const scopeOk = (n) => st.scopes[n.scope === "group" ? "group" : n.scope === "external" ? "external" : "internal"];
-    g.visible = new Set(g.nodes.filter((n) => scopeOk(n) && (n.pkts > 0 || !st.protos.size)).map((n) => n.id));
     g.maxBytes = Math.max(1, ...g.nodes.map((n) => n.bytes));
     g.maxEdge = Math.max(1, ...g.edges.map((e) => e.pkts));
-    renderStatus();
+    g.range = range;
+    computeVisible();
     if (st.sel?.type === "node" && !g.byId.has(st.sel.id)) st.sel = null;
     if (redraw) { renderer?.update(); renderPanel(); }
+  }
+
+  /** Which nodes / edges are drawn: scope checkboxes, protocol / window counts, progressive time. */
+  function computeVisible() {
+    const g = st.graph; if (!g) return false;
+    const scopeOk = (n) => st.scopes[n.scope === "group" ? "group" : n.scope === "external" ? "external" : "internal"];
+    const needTraffic = st.protos.size || g.range;
+    const prog = st.time.mode === "progressive", t = st.time.t;
+    const seen = (x) => x.first !== null && x.first <= t;
+    g.visible = new Set(g.nodes.filter((n) => scopeOk(n) && (n.pkts > 0 || !needTraffic) && (!prog || seen(n))).map((n) => n.id));
+    g.edgeVisible = new Set(g.edges.filter((e) => e.pkts && g.visible.has(e.a) && g.visible.has(e.b) && (!prog || seen(e))).map((e) => e.id));
+    const sig = `${g.visible.size}/${g.edgeVisible.size}`;
+    const changed = sig !== st.time.sig;
+    st.time.sig = sig;
+    renderStatus();
+    return changed;
+  }
+
+  /** The time window the topology is restricted to ("Active in window" mode), or null. */
+  function timeWindow() {
+    if (st.time.mode !== "window") return null;
+    if (st.time.range) return st.time.range;
+    const tl = st.summary?.timeline; if (!tl) return null;
+    const w = trailing();
+    return [st.time.t - w, st.time.t];
+  }
+  function trailing() {
+    const tl = st.summary.timeline;
+    return Math.max(1, (tl.end - tl.start) / 50);
+  }
+
+  // Throttled time updates: progressive mode is decided here (cheap); window mode asks the worker.
+  let winT = 0, winLast = 0, progLast = 0, progT = 0;
+  function onTime() {
+    if (!st.graph) return;
+    if (st.time.mode === "progressive") {
+      const now = performance.now();
+      clearTimeout(progT);
+      const run = () => { progLast = performance.now(); if (computeVisible()) { renderer?.update(); renderPanel(); } };
+      if (now - progLast > 200) run(); else progT = setTimeout(run, 200);
+    } else if (st.time.mode === "window" && !st.time.range) {
+      const now = performance.now();
+      clearTimeout(winT);
+      const run = () => { winLast = performance.now(); applyFilters(); };
+      if (now - winLast > 300) run(); else winT = setTimeout(run, 300);
+    }
   }
 
   async function mount() {
@@ -227,6 +288,7 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
   }
 
   function dispose() {
+    graphQ.bump(); st.gen++;
     renderer?.dispose(); renderer = null;
     layoutWorker?.terminate(); layoutWorker = null; layoutPending.clear();
     st.graph = st.base = null;
@@ -237,7 +299,14 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     st.sel = sel;
     renderer?.update();
     renderPanel();
-    if (!silent) onSelect?.(sel && sel.type !== "packet" ? filterFor(sel) : null, sel);
+    if (!silent) onSelect?.(sel && sel.type !== "packet" ? filterFor(sel) : null, labelFor(sel));
+  }
+  function labelFor(sel) {
+    const g = st.graph;
+    if (!sel || !g) return "";
+    if (sel.type === "node") return `Topology: ${g.byId.get(sel.id)?.label || sel.id}`;
+    const e = g.edges.find((x) => x.id === sel.id);
+    return e ? `Topology: ${g.byId.get(e.a)?.label} ↔ ${g.byId.get(e.b)?.label}` : "Topology selection";
   }
   function filterFor(sel) {
     if (!sel) return "";
@@ -318,16 +387,20 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     const canvas = el("canvas", { tabindex: "0", "aria-label": "Communication graph. Use the List button for a keyboard-accessible table of nodes." });
     stage.replaceChildren(canvas);
     overlay.hidden = true;
-    const ctx = canvas.getContext("2d");
+    const screen = canvas.getContext("2d");
+    // The graph itself is drawn to an offscreen layer only when it changes; animation frames
+    // copy that layer and draw the particles on top.
+    const layer = document.createElement("canvas");
+    const ctx = layer.getContext("2d");
     const cam = { x: 0, y: 0, k: 1 };
-    let W = 0, H = 0, dpr = 1, raf = 0;
+    let W = 0, H = 0, dpr = 1, raf = 0, dirty = true;
     const P = () => st.pos[2];
 
     function resize() {
       const r = stage.getBoundingClientRect();
       dpr = window.devicePixelRatio || 1;
       W = Math.max(1, r.width); H = Math.max(1, r.height);
-      canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+      canvas.width = layer.width = Math.round(W * dpr); canvas.height = layer.height = Math.round(H * dpr);
       canvas.style.width = `${W}px`; canvas.style.height = `${H}px`;
       draw();
     }
@@ -336,7 +409,17 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
 
     const toScreen = (x, y) => [(x - cam.x) * cam.k + W / 2, (y - cam.y) * cam.k + H / 2];
     const toWorld = (sx, sy) => [(sx - W / 2) / cam.k + cam.x, (sy - H / 2) / cam.k + cam.y];
-    function draw() { cancelAnimationFrame(raf); raf = requestAnimationFrame(paint); }
+    function draw() { dirty = true; schedule(); }
+    function schedule() { cancelAnimationFrame(raf); raf = requestAnimationFrame(compose); }
+    function compose() {
+      if (dirty) { dirty = false; paint(); }
+      screen.setTransform(1, 0, 0, 1, 0, 0);
+      screen.clearRect(0, 0, canvas.width, canvas.height);
+      screen.drawImage(layer, 0, 0);
+      screen.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const pos = P();
+      drawParticles(screen, (id) => { const p = pos.get(id); return p ? toScreen(p[0], p[1]) : null; }, W, H);
+    }
 
     function paint() {
       const g = st.graph; if (!g) return;
@@ -347,7 +430,7 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       // edges
       ctx.lineCap = "round";
       for (const e of g.edges) {
-        if (!g.visible.has(e.a) || !g.visible.has(e.b) || !e.pkts) continue;
+        if (!g.edgeVisible.has(e.id)) continue;
         const pa = pos.get(e.a), pb = pos.get(e.b);
         if (!pa || !pb) continue;
         const on = !f || f.edges.has(e.id);
@@ -432,6 +515,8 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
 
     function hit(sx, sy) {
       const g = st.graph, pos = P(); if (!g) return null;
+      const ph = hitParticle(sx, sy);
+      if (ph) return ph;
       const zs = Math.max(0.55, Math.min(1.8, Math.sqrt(cam.k)));
       let best = null, bestD = Infinity;
       for (const n of g.nodes) {
@@ -444,7 +529,7 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       if (best) return best;
       // edges: distance to segment
       for (const e of g.edges) {
-        if (!g.visible.has(e.a) || !g.visible.has(e.b) || !e.pkts) continue;
+        if (!g.edgeVisible.has(e.id)) continue;
         const pa = pos.get(e.a), pb = pos.get(e.b);
         const [x1, y1] = toScreen(pa[0], pa[1]), [x2, y2] = toScreen(pb[0], pb[1]);
         const dx = x2 - x1, dy = y2 - y1, L2 = dx * dx + dy * dy || 1;
@@ -487,6 +572,7 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       const d = drag; drag = null;
       canvas.classList.remove("panning");
       if (!d || d.moved) return;
+      if (d.hit?.type === "particle") { onParticle?.(d.hit.p); return; }
       const now = performance.now(), id = d.hit?.id || null;
       if (id && lastClick.id === id && now - lastClick.t < 350) { focus(id); lastClick = { t: 0, id: null }; return; }
       lastClick = { t: now, id };
@@ -537,6 +623,7 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     return {
       kind: "2d",
       update() { palette(); draw(); },
+      frame() { schedule(); },
       fit() { fitTo(st.graph ? [...st.graph.visible] : []); },
       focus,
       resize,
@@ -566,6 +653,7 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       .nodeResolution(12)
       .cooldownTicks(0).warmupTicks(0)                  // positions are fixed; never run its simulation
       .enableNodeDrag(false)
+      .enablePointerInteraction(false)                  // picking is ours: works while the render loop is paused
       .linkDirectionalParticles(0);
     const objs = { nodes: [], links: [] };
     let raf = 0, idleT = 0, running = true;
@@ -577,7 +665,7 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
         return { id: n.id, d: n, x: p[0], y: p[1], z: p[2], fx: p[0], fy: p[1], fz: p[2] };
       });
       const vis = new Set(objs.nodes.map((n) => n.id));
-      objs.links = g.edges.filter((e) => e.pkts && vis.has(e.a) && vis.has(e.b)).map((e) => ({ id: e.id, source: e.a, target: e.b, e }));
+      objs.links = g.edges.filter((e) => g.edgeVisible.has(e.id) && vis.has(e.a) && vis.has(e.b)).map((e) => ({ id: e.id, source: e.a, target: e.b, e }));
       fg.graphData({ nodes: objs.nodes, links: objs.links });
     }
     function styles() {
@@ -590,24 +678,75 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       wake();
     }
 
-    fg.onNodeClick((o) => clickThing({ type: "node", id: o.id }))
-      .onLinkClick((o) => clickThing({ type: "edge", id: o.id }))
-      .onBackgroundClick(() => select(null))
-      .onNodeHover((o) => { st.hover = o?.id || null; box.style.cursor = o ? "pointer" : ""; hoverTip(o ? { type: "node", id: o.id } : null); wake(); })
-      .onLinkHover((o) => { box.style.cursor = o ? "pointer" : ""; hoverTip(o ? { type: "edge", id: o.id } : null); });
-    let lastClick = { t: 0, id: null };
+    // Picking from our own projected positions (the library only picks inside its render loop,
+    // which is paused when idle; that made the first click after a pause miss).
+    let lastClick = { t: 0, id: null }, down = null;
     function clickThing(h) {
+      if (h.type === "particle") { onParticle?.(h.p); return; }
       const now = performance.now();
       if (lastClick.id === h.id && now - lastClick.t < 350) { focus(h.id); lastClick = { t: 0, id: null }; return; }
       lastClick = { t: now, id: h.id };
       select(h);
     }
-    let mouse = [0, 0];
-    box.addEventListener("pointermove", (e) => { const r = box.getBoundingClientRect(); mouse = [e.clientX - r.left, e.clientY - r.top]; });
-    function hoverTip(h) { if (!h) { tipEl.hidden = true; return; } showTip(h, mouse[0], mouse[1]); }
+    const local = (e) => { const r = box.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+    box.addEventListener("pointerdown", (e) => { down = { p: local(e), moved: false }; }, { capture: true });
+    box.addEventListener("pointermove", (e) => {
+      const [x, y] = local(e);
+      if (down) { if (Math.hypot(x - down.p[0], y - down.p[1]) > 4) down.moved = true; tipEl.hidden = true; return; }
+      const h = pick3(x, y);
+      const id = h?.type === "node" ? h.id : null;
+      box.style.cursor = h ? "pointer" : "";
+      if (id !== st.hover) { st.hover = id; paintOverlay(); }
+      showTip(h, x, y);
+    }, { capture: true });
+    box.addEventListener("pointerup", (e) => {
+      const d = down; down = null;
+      if (!d || d.moved || e.button !== 0) return;
+      const [x, y] = local(e);
+      const h = pick3(x, y);
+      if (h) clickThing(h); else select(null);
+    }, { capture: true });
+    box.addEventListener("pointerleave", () => { tipEl.hidden = true; if (st.hover) { st.hover = null; paintOverlay(); } });
+    let proj = new Map();
+    function project() {
+      const r = stage.getBoundingClientRect();
+      const cam = fg.camera(), cp = cam.position;
+      const focal = r.height / 2 / Math.tan((cam.fov * Math.PI) / 360);
+      const m = cam.matrixWorld.elements, dir = [-m[8], -m[9], -m[10]];   // viewing direction
+      proj = new Map();
+      for (const o of objs.nodes) {
+        const s = fg.graph2ScreenCoords(o.x, o.y, o.z);
+        const dist = Math.hypot(o.x - cp.x, o.y - cp.y, o.z - cp.z);
+        if (!Number.isFinite(s.x) || dist < 1) continue;
+        if ((o.x - cp.x) * dir[0] + (o.y - cp.y) * dir[1] + (o.z - cp.z) * dir[2] <= 0) continue;   // behind the camera
+        proj.set(o.id, { x: s.x, y: s.y, rr: (nodeRadius(o.d) * R3D * focal) / dist, dist });
+      }
+      return proj;
+    }
+    function pick3(x, y) {
+      const ph = hitParticle(x, y);
+      if (ph) return ph;
+      if (running) project();
+      let best = null, bestD = Infinity;
+      for (const [id, p] of proj) {
+        const d = Math.hypot(p.x - x, p.y - y);
+        if (d < Math.max(6, p.rr + 4) && p.dist < bestD) { best = { type: "node", id }; bestD = p.dist; }
+      }
+      if (best) return best;
+      let bd = 5;
+      for (const o of objs.links) {
+        const a = proj.get(o.source.id ?? o.source), b = proj.get(o.target.id ?? o.target);
+        if (!a || !b) continue;
+        const dx = b.x - a.x, dy = b.y - a.y, L2 = dx * dx + dy * dy || 1;
+        const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / L2));
+        const d = Math.hypot(x - (a.x + t * dx), y - (a.y + t * dy));
+        if (d < bd) { bd = d; best = { type: "edge", id: o.id }; }
+      }
+      return best;
+    }
 
     // Rings and labels: drawn on a 2D overlay from projected positions, only while something changes.
-    function paintOverlay() {
+    function paintOverlay(reuse = false) {
       const g = st.graph; if (!g) return;
       const r = stage.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
       if (overlay.width !== Math.round(r.width * dpr) || overlay.height !== Math.round(r.height * dpr)) {
@@ -616,16 +755,8 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       }
       octx.setTransform(dpr, 0, 0, dpr, 0, 0);
       octx.clearRect(0, 0, r.width, r.height);
-      const cam = fg.camera(), cp = cam.position;
-      const focal = r.height / 2 / Math.tan((cam.fov * Math.PI) / 360);
       const f = focusSets();
-      const proj = new Map();
-      for (const o of objs.nodes) {
-        const s = fg.graph2ScreenCoords(o.x, o.y, o.z);
-        const dist = Math.hypot(o.x - cp.x, o.y - cp.y, o.z - cp.z);
-        if (!Number.isFinite(s.x) || dist < 1) continue;
-        proj.set(o.id, { x: s.x, y: s.y, rr: (nodeRadius(o.d) * R3D * focal) / dist, dist });
-      }
+      if (!reuse || !proj.size) project();
       // protocol rings for nodes that are large enough on screen
       for (const o of objs.nodes) {
         const p = proj.get(o.id); if (!p || p.rr < 2.5) continue;
@@ -661,20 +792,27 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
         octx.lineWidth = 3; octx.strokeStyle = pal.bg; octx.strokeText(text, p.x, by);
         octx.fillStyle = f && !f.nodes.has(id) ? pal.faint : pal.text; octx.fillText(text, p.x, by);
       }
+      drawParticles(octx, (id) => { const p = proj.get(id); return p ? [p.x, p.y] : null; }, r.width, r.height);
     }
 
     // Render loop control: run while the user interacts or the camera animates, then pause.
+    let frames = 0;
     function wake(ms = 1500) {
       // Set the flag first: resuming ticks the controls, which emit "change" and call wake() again.
       if (!running) { running = true; fg.resumeAnimation(); }
+      frames = 0;
       clearTimeout(idleT);
-      idleT = setTimeout(() => {
+      const idle = () => {
+        // Only pause after the library has really drawn a few frames (in a background tab
+        // animation frames don't run, and pausing then would leave a stale picture).
+        if (frames < 3) { idleT = setTimeout(idle, 300); return; }
         fg.pauseAnimation(); running = false;
         try { fg.renderer().render(fg.scene(), fg.camera()); } catch { /* context lost */ }   // final frame
         paintOverlay();
-      }, ms);
+      };
+      idleT = setTimeout(idle, ms);
       cancelAnimationFrame(raf);
-      const loop = () => { paintOverlay(); if (running) raf = requestAnimationFrame(loop); };
+      const loop = () => { frames++; paintOverlay(); if (running) raf = requestAnimationFrame(loop); };
       raf = requestAnimationFrame(loop);
     }
     for (const ev of ["pointerdown", "wheel", "keydown", "pointermove"]) box.addEventListener(ev, () => wake(ev === "pointermove" ? 600 : 1500), { passive: true, capture: true });
@@ -682,6 +820,11 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
 
     const ro = new ResizeObserver(() => { const r = stage.getBoundingClientRect(); fg.width(r.width).height(r.height); wake(); });
     ro.observe(stage);
+    // If the GPU context goes away (driver reset, too many contexts), fall back to 2D; playback
+    // doesn't depend on the renderer, so it carries on.
+    const gl = fg.renderer().domElement;
+    const onLost = (e) => { e.preventDefault(); contextLost(); };
+    gl.addEventListener("webglcontextlost", onLost);
 
     /** Frame these nodes: bounding sphere from our own positions, distance from the field of view. */
     function fitTo(ids, ms = 600) {
@@ -718,8 +861,12 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       update() { palette(); fg.backgroundColor(pal.bg); data(); styles(); },
       fit(instant) { fitTo(objs.nodes.map((o) => o.id), instant ? 0 : 600); },
       focus,
+      // A playback frame: if the camera is still, reuse the last projection (no WebGL render).
+      frame() { if (!running) { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => paintOverlay(true)); } },
       resize() { const r = stage.getBoundingClientRect(); fg.width(r.width).height(r.height); wake(); },
+      loseContext() { fg.renderer().getContext().getExtension("WEBGL_lose_context")?.loseContext(); },
       dispose() {
+        gl.removeEventListener("webglcontextlost", onLost);
         clearTimeout(idleT); cancelAnimationFrame(raf); ro.disconnect();
         fg.pauseAnimation();
         try { fg._destructor?.(); } catch { /* best effort */ }
@@ -731,11 +878,70 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     };
   }
 
+  // ---------------------------------------------------------------- particles
+  // Each particle is a recorded packet (or a labelled aggregate of several) travelling from its
+  // source node to its destination node. Hit-boxes from the last drawn frame serve clicks.
+  let particleHits = [];
+  function drawParticles(c, scr, W, H) {
+    particleHits = [];
+    const list = player?.particles;
+    if (!list?.length || !st.graph) return;
+    const g = st.graph, f = focusSets();
+    const aggs = [];
+    for (const p of list) {
+      if (!g.visible.has(p.s) || !g.visible.has(p.d)) continue;
+      const a = scr(p.s), b = scr(p.d);
+      if (!a || !b) continue;
+      const u = player.progress(p);
+      const x = a[0] + (b[0] - a[0]) * u, y = a[1] + (b[1] - a[1]) * u;
+      if (x < -20 || y < -20 || x > W + 20 || y > H + 20) continue;
+      const agg = p.count > 1;
+      const r = agg ? 3.2 + Math.min(5, Math.log2(p.count)) : 2.7;
+      c.globalAlpha = f && !(f.nodes.has(p.s) && f.nodes.has(p.d)) ? 0.18 : 0.95;
+      c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2);
+      c.fillStyle = protoCol(p.proto === "Other" ? "" : p.proto); c.fill();
+      if (agg) { c.lineWidth = 1.2; c.strokeStyle = pal.text; c.stroke(); aggs.push({ x, y, r, p }); }
+      particleHits.push({ x, y, r, p });
+    }
+    // Aggregates say so: "×N" next to the largest ones (a few, to stay readable).
+    c.globalAlpha = 1;
+    c.font = "600 10px system-ui, sans-serif"; c.textAlign = "left"; c.textBaseline = "middle";
+    aggs.sort((m, n) => n.p.count - m.p.count);
+    for (const a of aggs.slice(0, 16)) {
+      const t = `×${fmtNum(a.p.count)}`;
+      c.lineWidth = 3; c.strokeStyle = pal.bg; c.strokeText(t, a.x + a.r + 3, a.y);
+      c.fillStyle = pal.text; c.fillText(t, a.x + a.r + 3, a.y);
+    }
+  }
+  function hitParticle(x, y) {
+    let best = null, bd = Infinity;
+    for (const h of particleHits) {
+      const d = Math.hypot(h.x - x, h.y - y);
+      if (d < h.r + 4 && d < bd) { bd = d; best = h; }
+    }
+    return best ? { type: "particle", p: best.p } : null;
+  }
+  /** Lost the WebGL context (e.g. GPU reset): continue in 2D without touching playback. */
+  async function contextLost() {
+    if (renderer?.kind !== "3d") return;
+    renderer.dispose(); renderer = null;
+    st.mode = 2; renderModeSeg();
+    note.hidden = false; note.textContent = "The 3D graphics context was lost; switched to 2D. Playback continues.";
+    setTimeout(() => { note.hidden = true; }, 6000);
+    await relayout();
+    await mount();
+  }
+
   // ------------------------------------------------------------------ tooltip
   function showTip(h, sx, sy) {
     const g = st.graph;
     if (!h || !g) { tipEl.hidden = true; return; }
-    if (h.type === "node") {
+    if (h.type === "particle") {
+      const p = h.p, a = g.byId.get(p.s), b = g.byId.get(p.d);
+      tipEl.textContent = p.count > 1
+        ? `Aggregate: ${fmtNum(p.count)} ${p.proto} packets (${fmtBytes(p.len)}), ${a?.label || "?"} → ${b?.label || "?"}, packets ${fmtNum(p.firstNo)}–${fmtNum(p.lastNo)} · click for the list`
+        : `Packet ${fmtNum(p.no || p.firstNo)} · ${p.proto} · ${fmtNum(p.len)} bytes · ${a?.label || "?"} → ${b?.label || "?"} · click to open`;
+    } else if (h.type === "node") {
       const n = g.byId.get(h.id);
       tipEl.textContent = `${n.label}${n.sub && n.sub !== n.label ? ` · ${n.sub}` : ""} · ${plural(n.pkts, "packet")}`;
     } else {
@@ -761,12 +967,28 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
         hidden ? ` · ${fmtNum(hidden)} hidden by filters` : ""),
       s.unplacedPkts ? el("span", { title: "Packets with neither a MAC nor an IP endpoint to draw (e.g. some cooked or malformed frames). They're still in the packet table." }, `${plural(s.unplacedPkts, "packet")} without a drawable endpoint`) : null,
       st.protos.size ? el("span", null, `Protocols: ${[...st.protos].join(", ")} (${plural(s.considered, "packet")})`) : null,
+      timeStatus(g),
       el("span", { class: "legend" },
         el("span", null, el("i", { style: { background: "var(--text)" } }), "Device (MAC)"),
         el("span", null, el("i", { class: "ring", style: { borderStyle: "solid", borderColor: "var(--muted)" } }), "IP endpoint"),
         el("span", null, el("i", { class: "ring" }), "Group"),
         el("span", null, el("i", { class: "ring", style: { borderStyle: "solid", borderColor: "var(--warn)" } }), "Gateway"),
         el("span", { title: "Coloured arcs around a node show its protocol mix; edges take their main protocol's colour." }, "Rings = protocols")));
+  }
+
+  function timeStatus(g) {
+    const m = st.time.mode;
+    if (m === "progressive") {
+      const all = g.nodes.filter((n) => n.first !== null).length;
+      return el("span", { class: "tm", title: "A node appears when the capture first shows traffic from or to it. That is the first observation in this capture, not proof that a device joined the network then." },
+        `As first observed: ${fmtNum(g.visible.size)} of ${fmtNum(all)} nodes so far (first seen in this capture, not necessarily joining)`);
+    }
+    if (m === "window" && g.range) {
+      const [a, b] = g.range;
+      return el("span", { class: "tm", title: "Only nodes and edges with packets in this time window are drawn; edge counts are for the window." },
+        st.time.range ? `Active in the selected range (${fmtDuration(b - a)}): ${plural(g.stats.considered, "packet")}` : `Active in the last ${fmtDuration(b - a)} before the playhead: ${plural(g.stats.considered, "packet")}`);
+    }
+    return null;
   }
 
   // ------------------------------------------------------------ filters popover
@@ -783,7 +1005,7 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     };
     fill(pop,
       el("div", null, el("h4", null, "Protocols"),
-        protos.map((p) => el("label", null, el("input", { type: "checkbox", checked: st.protos.has(p), onchange: (e) => { if (e.target.checked) st.protos.add(p); else st.protos.delete(p); applyFilters(); } }),
+        protos.map((p) => el("label", null, el("input", { type: "checkbox", checked: st.protos.has(p), onchange: (e) => { if (e.target.checked) st.protos.add(p); else st.protos.delete(p); applyFilters(); onQueryChange?.(); } }),
           el("span", { class: "sw", style: { background: `var(${protoVar(p)})`, width: "10px", height: "10px", borderRadius: "50%", display: "inline-block" } }), p)),
         el("div", { class: "prov" }, "None ticked = all traffic. Nodes with no matching packets are hidden.")),
       el("div", null, el("h4", null, "Show"),
@@ -825,12 +1047,12 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
         el("dl", { class: "kv" },
           el("dt", null, "Packets"), el("dd", null, `${fmtNum(e.pkts)} (${fmtNum(e.pktsAB)} → · ${fmtNum(e.pktsBA)} ←)`),
           el("dt", null, "Bytes"), el("dd", null, fmtBytes(e.bytes)),
-          el("dt", null, "Active"), el("dd", null, `${e.first.toFixed(3)} s → ${e.last.toFixed(3)} s (${fmtDuration(e.last - e.first)})`),
+          e.first !== null ? [el("dt", null, "Active"), el("dd", null, `${e.first.toFixed(3)} s → ${e.last.toFixed(3)} s (${fmtDuration(e.last - e.first)})`)] : null,
           el("dt", null, "Conversations"), el("dd", null, e.convIds.length >= 50 ? "50 or more" : fmtNum(e.convIds.length))),
         minibars(e.protos),
         el("div", { class: "actions" },
-          el("button", { class: "btn small primary", onclick: () => onShowPackets(filterFor(s)) }, "Show packets"),
-          e.convIds.length === 1 ? el("button", { class: "btn small", onclick: () => onShowPackets(`conv==${e.convIds[0]}`) }, "The conversation") : null,
+          el("button", { class: "btn small primary", onclick: () => onShowPackets(filterFor(s), labelFor(s)) }, "Show packets"),
+          e.convIds.length === 1 ? el("button", { class: "btn small", onclick: () => onShowPackets(`conv==${e.convIds[0]}`, `Conversation #${e.convIds[0]}`) }, "The conversation") : null,
           el("button", { class: "btn small", onclick: () => select({ type: "node", id: a.id }) }, short(a.label, 16)),
           el("button", { class: "btn small", onclick: () => select({ type: "node", id: b.id }) }, short(b.label, 16))),
         st.protos.size ? el("div", { class: "prov" }, `Counts are for the selected protocols only (${[...st.protos].join(", ")}).`) : null);
@@ -854,7 +1076,7 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
         el("dt", null, "Peers"), el("dd", null, fmtNum(peers.length))),
       minibars(n.protos),
       el("div", { class: "actions" },
-        el("button", { class: "btn small primary", onclick: () => onShowPackets(filterFor(s)) }, "Show packets"),
+        el("button", { class: "btn small primary", onclick: () => onShowPackets(filterFor(s), labelFor(s)) }, "Show packets"),
         el("button", { class: "btn small", onclick: () => renderer?.focus(n.id) }, "Focus"),
         n.kind === "group" && n.members ? el("button", { class: "btn small", onclick: () => expand(n.id) }, `Show ${fmtNum(Math.min(st.base.stats.limits.expandStep, n.members))} more`) : null),
     ];
@@ -916,6 +1138,21 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     rebuild: () => (st.summary ? rebuild() : null),
     retheme() { renderer?.update(); },
     dispose,
+    // ---- Time Machine
+    setPlayer(p) { player = p; },
+    /** What playback should ask the worker for: the same mapping, protocols and filters as drawn. */
+    playQuery() {
+      return { limits: getLimits(), expanded: st.expanded, pinned: st.pinned, protos: [...st.protos], expr: getExpr?.() || "", mapKey: st.mapKey, ids: st.ids || [] };
+    },
+    /** Is a packet between these nodes drawable right now? (hidden ones are counted, not drawn) */
+    isShown(s, d) { const g = st.graph; return !!g && g.visible.has(s) && g.visible.has(d); },
+    frame() { renderer?.frame?.(); },
+    setTimeMode(mode) { st.time.mode = mode; st.time.sig = ""; applyFilters(); },
+    setTimeRange(r) { st.time.range = r; if (st.time.mode === "window") applyFilters(); },
+    setPlayhead(t) { st.time.t = t; onTime(); },
+    get timeMode() { return st.time.mode; },
+    loseContext() { renderer?.loseContext?.(); },
+    get rendererKind() { return renderer?.kind || null; },
   };
 }
 
@@ -935,14 +1172,27 @@ function hasWebGL() {
   } catch { return false; }
 }
 let scriptPromise = null;
+/**
+ * Load the vendored 3D library. While its code evaluates, it appends three <style> elements to
+ * <head> (tooltip and nav-info styles). Our CSP (style-src 'self') blocks them anyway, which only
+ * produced console errors; the few rules we need are in css/app.css. So for the duration of the
+ * evaluation, <style> elements appended to <head> are kept detached instead of being blocked.
+ * The CSP itself is unchanged and the vendored file is not modified.
+ */
 function loadScript(src) {
   if (!scriptPromise) {
     scriptPromise = new Promise((resolve, reject) => {
+      const head = document.head;
+      const isStyle = (n) => n instanceof HTMLStyleElement;
+      const append = head.appendChild, insert = head.insertBefore;
+      head.appendChild = function (n) { return isStyle(n) ? n : append.call(this, n); };
+      head.insertBefore = function (n, ref) { return isStyle(n) ? n : insert.call(this, n, ref); };
+      const restore = () => { delete head.appendChild; delete head.insertBefore; };
       const s = document.createElement("script");
       s.src = src; s.async = true;
-      s.onload = resolve;
-      s.onerror = () => { scriptPromise = null; reject(new Error(`Couldn't load ${src}`)); };
-      document.head.append(s);
+      s.onload = () => { restore(); resolve(); };
+      s.onerror = () => { restore(); scriptPromise = null; reject(new Error(`Couldn't load ${src}`)); };
+      head.append(s);
     });
   }
   return scriptPromise;

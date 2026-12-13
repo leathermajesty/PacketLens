@@ -4,6 +4,9 @@ import { fill, $, el, fmtBytes, fmtNum, plural } from "./ui/dom.js";
 import { createPacketsView } from "./ui/packets.js";
 import { createGraphView, GRAPH_PREF_KEY } from "./ui/graphview.js";
 import { renderOverview, renderConversations, renderDeviceList, renderCaptureDetails } from "./ui/views.js";
+import { createTimelineView, absTime } from "./ui/timeline.js";
+import { createPlayer } from "./core/player.js";
+import { latestOnly, STALE, particleFilter, timeFilter } from "./core/playback.js";
 
 const SETTINGS_KEY = "packetlens.settings";
 const DEFAULTS = { localSubnets: "", maxPackets: 3000000, maxLocal: 150, maxExternal: 50, theme: "dark" };
@@ -60,27 +63,115 @@ const engine = new Engine();
 const request = (type, body) => engine.request(type, body);
 
 // ------------------------------------------------------------------------- app state
-const app = { summary: null, file: null, isSample: false, view: "welcome", ws: "topology", overviewDone: false, graphFilter: null };
+const app = { summary: null, file: null, isSample: false, view: "welcome", ws: "topology", overviewDone: false, playExpr: "", quietSelect: null };
 const views = { welcome: $("view-welcome"), progress: $("view-progress"), error: $("view-error"), workspace: $("view-workspace"), overview: $("view-overview") };
 const wsEl = $("view-workspace");
 
 const packets = createPacketsView($("ws-packets"), {
   request,
-  onSelect: (no) => { if (app.ws === "split") graph.highlightPacket(no); },
+  onSelect: (no) => { if (app.ws === "split") graph.highlightPacket(no); syncTimeToPacket(no); },
+  // The typed filter also filters playback and the timeline histogram.
+  onFilterApplied: (expr) => { if (expr !== app.playExpr) { app.playExpr = expr; player.queryChanged(); timeline.refresh(); } },
+  onChipRemoved: (key) => { if (key === "graph") graph.clear(); if (key === "time") timeline.setRange(null); },
 });
 const graph = createGraphView($("ws-graph"), {
   request,
   getLimits: graphLimits,
+  getExpr: () => packets.filter,
   onPacket: (no) => goPacket(no),
   openDialog,
-  // Selecting a node / edge filters the packet table when both are on screen (Split).
-  onSelect: (expr) => {
+  // Selecting a node / edge adds a filter chip to the packet table when both are on screen
+  // (Split). The typed filter is left alone.
+  onSelect: (expr, label) => {
     if (app.ws !== "split") return;
-    if (expr) { app.graphFilter = expr; packets.setFilter(expr); }
-    else if (app.graphFilter && packets.filter === app.graphFilter) { app.graphFilter = null; packets.setFilter(""); }
+    packets.setChip("graph", expr || null, label);
   },
-  onShowPackets: (expr) => { setWorkspace("split"); app.graphFilter = expr; packets.setFilter(expr); },
+  onShowPackets: (expr, label) => { setWorkspace("split"); packets.setChip("graph", expr, label); },
+  onParticle: (p) => showParticle(p),
+  onQueryChange: () => { player.queryChanged(); timeline.refresh(); },
 });
+
+// ----------------------------------------------------------------- Time Machine
+const player = createPlayer({
+  request: (type, body) => request(type, body).catch(() => null),
+  getQuery: () => graph.playQuery(),
+  onFrame: () => graph.frame(),
+  onStatus: (s) => { timeline.onStatus(s); graph.setPlayhead(s.t); },
+  isShown: (a, b) => graph.isShown(a, b),
+  raf: (f) => requestAnimationFrame(f), caf: (id) => cancelAnimationFrame(id), now: () => performance.now(),
+});
+graph.setPlayer(player);
+const timeline = createTimelineView($("ws-timeline"), {
+  request, player,
+  getFilter: () => ({ protos: graph.playQuery().protos, expr: packets.filter }),
+  onRange: (r) => {
+    graph.setTimeRange(r);
+    if (!r) return packets.setChip("time", null);
+    packets.setChip("time", timeFilter(r[0], r[1]), `Time ${absTime(app.summary.time.first + r[0]).slice(11, 23)} → ${absTime(app.summary.time.first + r[1]).slice(11, 23)}`);
+  },
+  onMode: (m) => graph.setTimeMode(m),
+  onStep: (dir) => stepPacket(dir),
+  onEvent: (dir) => jumpEvent(dir),
+});
+
+const stepQ = latestOnly((body) => request("step", body));
+const eventQ = latestOnly((body) => request("event", body));
+const timeQ = latestOnly((body) => request("packetTime", body));
+let cursor = null;     // {pos, t}: the packet last stepped to, so duplicates step one by one
+
+async function stepPacket(dir) {
+  player.pause();
+  const q = graph.playQuery();
+  const t = player.clock.t;
+  const pos = cursor && cursor.t === t ? cursor.pos : undefined;
+  const res = await stepQ({ pos, t, dir, limits: q.limits, expanded: q.expanded, pinned: q.pinned, protos: q.protos, expr: q.expr }).catch(() => null);
+  if (res === STALE || !res) return;
+  if (!res.packet) { timeline.note(dir > 0 ? "No later packet matches the current filters." : "No earlier packet matches the current filters.", 4000); return; }
+  player.seek(res.packet.t);
+  cursor = { pos: res.packet.pos, t: player.clock.t };
+  timeline.focusTime(res.packet.t);
+  await showPacket(res.packet.no);
+}
+async function jumpEvent(dir) {
+  player.pause();
+  const pos = cursor && cursor.t === player.clock.t ? cursor.pos : undefined;
+  const res = await eventQ({ t: player.clock.t, pos, dir, mask: timeline.eventMask }).catch(() => null);
+  if (res === STALE || !res) return;
+  if (!res.event) { timeline.note(dir > 0 ? "No later first observations." : "No earlier first observations.", 4000); return; }
+  const ev = res.event;
+  player.seek(ev.t);
+  cursor = { pos: ev.pos, t: player.clock.t };
+  timeline.focusTime(ev.t);
+  timeline.note(`${absTime(app.summary.time.first + ev.t)} · packet ${fmtNum(ev.no)}: ${ev.text}`, 12000);
+  await showPacket(ev.no);
+}
+/** Show one packet everywhere: a particle on the topology, highlighted ends, the table row. */
+async function showPacket(no) {
+  const pn = await request("packetNodes", { no }).catch(() => null);
+  if (!pn) return;
+  if (pn.src && pn.dst && pn.src !== pn.dst && graph.isShown(pn.src, pn.dst)) {
+    player.flash({ s: pn.src, d: pn.dst, proto: pn.proto, len: pn.len, no, firstNo: no, lastNo: no, t: pn.t, tEnd: pn.t });
+  }
+  graph.highlightPacket(no);
+  if (app.ws === "split" || app.ws === "packets") { app.quietSelect = no; await packets.locate(no, false); }
+}
+/** A packet selected in the table moves the (paused) playhead to its timestamp. */
+async function syncTimeToPacket(no) {
+  if (app.quietSelect === no) { app.quietSelect = null; return; }
+  if (player.clock.playing || !app.summary?.timeline?.timed) return;
+  const r = await timeQ({ no }).catch(() => null);
+  if (r === STALE || !r || r.t === null || r.t === player.clock.t) return;
+  player.seek(r.t);
+  cursor = { pos: r.pos, t: player.clock.t };
+  timeline.focusTime(r.t);
+}
+/** Clicking a particle: one packet opens it; an aggregate lists exactly the packets it stands for. */
+function showParticle(p) {
+  player.pause();
+  if (p.count === 1) { setWorkspace(app.ws === "topology" ? "split" : app.ws); showPacket(p.no || p.firstNo); return; }
+  setWorkspace("split");
+  packets.setChip("graph", particleFilter(p), `${fmtNum(p.count)} ${p.proto} packets (aggregate)`);
+}
 
 function goFilter(expr) { closeDialog(); setWorkspace(app.ws === "split" ? "split" : "packets"); packets.setFilter(expr); }
 function goPacket(no) { closeDialog(); setWorkspace(app.ws === "split" ? "split" : "packets"); packets.locate(no); }
@@ -100,11 +191,13 @@ function show(key) {
 
 /** Topology / Split / Packets share one container (the views stay alive); Overview is separate. */
 function setWorkspace(ws) {
+  // Leaving the topology stops the animation (it would run unseen).
+  if (ws === "overview" || ws === "packets") player.pause();
   if (ws === "overview") { app.ws = app.ws || "topology"; show("overview"); app.view = "overview"; renderToolbar(); return; }
   app.ws = ws;
   wsEl.dataset.ws = ws;
   show("workspace");
-  requestAnimationFrame(() => { graph.show(); packets.refresh(); });
+  requestAnimationFrame(() => { graph.show(); packets.refresh(); timeline.refresh(); });
 }
 
 function renderToolbar() {
@@ -209,7 +302,7 @@ function renderSettings(root) {
 }
 
 function closeCapture() {
-  engine.stop(); graph.dispose();
+  player.stop(); engine.stop(); graph.dispose();
   app.summary = null; app.file = null; app.overviewDone = false;
   $("capture-chip").hidden = true;
   show("welcome");
@@ -217,9 +310,12 @@ function closeCapture() {
 
 // ---------------------------------------------------------------------- open files
 async function openFile(file, { sample = false } = {}) {
+  // Replacing a capture: stop playback and drop every pending answer before the new worker starts.
+  player.stop(); cursor = null;
+  for (const q of [stepQ, eventQ, timeQ]) q.bump();
   engine.start();
   graph.dispose();
-  app.summary = null; app.overviewDone = false; app.file = file; app.isSample = sample; app.graphFilter = null;
+  app.summary = null; app.overviewDone = false; app.file = file; app.isSample = sample; app.playExpr = "";
   $("capture-chip").hidden = true;
   $("progress-title").textContent = `Analysing ${file.name}`;
   $("progress-bar").style.width = "0%";
@@ -236,8 +332,10 @@ async function openFile(file, { sample = false } = {}) {
     summary.timing.totalMs = Math.round(performance.now() - t0);
     renderChip(file, summary, sample);
     await packets.load();
+    timeline.load(summary);
     setWorkspace("topology");
     await graph.load(summary);
+    player.load(summary.timeline);
   } catch (err) {
     if (err.message === "cancelled") return show("welcome");
     showError(`Unexpected error while analysing: ${err.message}`);
@@ -294,6 +392,10 @@ window.addEventListener("drop", (e) => {
 });
 
 window.addEventListener("keydown", (e) => {
+  const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName) || dlg.open;
+  if (e.key === " " && !typing && app.summary && app.view === "workspace" && app.ws !== "packets" && !document.activeElement?.closest?.("button, .vt")) {
+    e.preventDefault(); player.toggle();
+  }
   if (e.key === "/" && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName) && app.summary) {
     e.preventDefault(); if (app.view !== "workspace" || app.ws === "topology") setWorkspace("packets"); packets.focusFilter();
   }

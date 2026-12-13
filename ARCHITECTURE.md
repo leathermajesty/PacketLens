@@ -6,7 +6,7 @@ PacketLens has two parts:
 
 | Part | Where | What it is | Status |
 |---|---|---|---|
-| **PacketLens Analyzer** | `app/` | Browser-only, offline PCAP/PCAPNG forensics, topology first. Static files, no server, nothing uploaded. | **Primary**: engine + redesign Phases 1–2 built |
+| **PacketLens Analyzer** | `app/` | Browser-only, offline PCAP/PCAPNG forensics, topology first. Static files, no server, nothing uploaded. | **Primary**: engine + redesign Phases 1–3A built |
 | **PacketLens Live** (legacy) | `legacy/` | Python + scapy live capture of the local Wi-Fi with a local web dashboard. | Archived, unchanged, still tested |
 
 This document covers the assessment of the original code, the decisions for the browser
@@ -157,7 +157,7 @@ app/                       static site: deploy this folder as-is
   index.html               shell + strict CSP
   css/app.css              theme (from the legacy dashboard)
   js/main.js               UI bootstrap, toolbar workspaces, dialogs, worker client
-  js/worker.js             analysis worker (message protocol below)
+  js/worker.js             analysis worker: runs core/service.js (message protocol below)
   js/layout-worker.js      layout worker (positions only)
   js/core/                 pure modules: no DOM, also run under Node for tests
     bytes.js               bounds-checked reads
@@ -172,9 +172,14 @@ app/                       static site: deploy this folder as-is
     filter.js              filter language → predicate (incl. node== for graph nodes)
     graph.js               graph mapping (limits, groups, stable ids), aggregation, search
     layout.js              Barnes–Hut force layout (2D/3D), overlap removal, pinning
+    timeline.js            time index (sorted order), histograms, events, playback batches
+    playback.js            playback clock, batch prefetch buffer, latest-only requests
+    player.js              playback controller: clock + buffer + particles (no DOM)
+    service.js             the worker's request handler (DOM-free, tested under Node)
   js/ui/                   DOM code only
     packets.js             virtualised packet table + details + hex
-    graphview.js           topology: 3D/2D renderers, search, filters, details panel
+    graphview.js           topology: 3D/2D renderers, particles, search, filters, details panel
+    timeline.js            timeline under the topology: controls, histogram, range, read-outs
     views.js               overview, conversations, device list/profile, capture details
     dom.js                 safe DOM helpers and formatting
   vendor/                  3d-force-graph.min.js (+ LICENSE, README with version and SHA-256)
@@ -197,7 +202,16 @@ docs/                      BENCHMARKS.md, DEPLOYMENT.md
 | `{type: "graph", limits, expanded, pinned, protos?, expr?, range?}` | `graph {graph: {nodes, edges, stats}}`: bounded by the limits; same node ids whatever the filter |
 | `{type: "search", q}` | `search {results[]}`: devices and addresses (≤ 30), with the node that draws them |
 | `{type: "groupMembers", groupId}` | `groupMembers {members[]}` (≤ 200, largest first) |
-| `{type: "packetNodes", no}` | `packetNodes {src, dst}`: graph node ids of a packet's two ends |
+| `{type: "packetNodes", no}` | `packetNodes {src, dst, t, pos, proto, len}`: graph node ids of a packet's two ends, its time and time-order position |
+| `{type: "hist", t0, t1, bins, protos?, expr?}` | `hist {pkts, bytes, width, total}` (≤ 4,000 bins, exact counts, cached) |
+| `{type: "batch", t0, t1, limits, …, protos?, expr?}` | `batch {mode, items, names, total, kept, filteredOut, unplaced, sameNode, next, nextKept, truncated, mapKey}`: typed arrays, transferred |
+| `{type: "seek", t}` | `seek {processed, last}` (binary search) |
+| `{type: "step", pos?, t, dir, …}` / `{type: "event", pos?, t, dir, mask}` | the previous / next (matching) packet, or first observation of an endpoint (or flow) |
+| `{type: "gaps", minGap}` / `{type: "packetTime", no}` | idle periods / a packet's time and position |
+| `{type: "close"}` | `closed`: the capture is dropped |
+
+The graph reply also carries `mapKey` and `ids` (node id per mapping index): playback batches
+refer to nodes by index, and a batch built for another mapping is discarded by the page.
 
 A request id on every message pairs replies with requests. Cancelling = terminate the worker.
 
@@ -255,13 +269,56 @@ styles are blocked and supplied from `app.css` instead. The 2D mode is our own c
 * **Positions** live in the page, keyed by node id, per 2D/3D. New nodes are laid out with
   existing ones pinned.
 
-### Playback architecture (Phase 3, designed, not built)
-The worker owns time: a sorted index of packet order by timestamp (handles out-of-order and
-missing timestamps), a histogram query at a chosen resolution, and playback batches for a
-`[t0, t1)` window. The batches return per-edge packet counts plus up to N individual packets
-with numbers, so particles are always observed packets or labelled aggregates. The page runs
-the clock and requests the next window ahead of time. Rendering only consumes batches. Seek
-cancels outstanding batches by generation number.
+### Playback architecture (Phase 3A, built)
+
+```
+ page                                                   analysis worker
+ ┌──────────────────────────────┐   batch [t0,t1)    ┌────────────────────────────────┐
+ │ PlayClock (wall time × speed,│ ─────────────────► │ TimeIndex: order (Uint32) +    │
+ │  skip idle, range)           │ ◄───────────────── │  t (Float64, sorted, relative) │
+ │ BatchBuffer (2 s ahead,      │  typed arrays,     │  binary search, histograms,    │
+ │  generation = stale guard)   │  transferred       │  first-observation events      │
+ │ particles (≤ 3,000 in flight)│                    │ playbackBatch: ≤ 200k scanned, │
+ │ renderers draw; never fetch  │                    │  ≤ 400 items, else aggregates  │
+ └──────────────────────────────┘                    └────────────────────────────────┘
+```
+
+* **Time index** (`core/timeline.js`): built once after analysis (17 bytes per packet). Packets
+  sorted by timestamp with ties in file order, so packet numbers are never rewritten.
+  Out-of-order input is detected and sorted; packets without a timestamp (PCAPNG Simple Packet
+  Blocks) are flagged `NOTIME`, counted, kept in the table and left off the timeline. Times are
+  seconds relative to the first timed packet, computed from the original seconds/nanoseconds,
+  so microsecond spacing survives multi-day captures.
+* **Batches** are half-open windows `[t0, t1)`. A batch reads at most 200,000 packets; if it
+  stops early it cuts `t1` between two different timestamps (never through equal ones) and the
+  page asks for the rest. Every packet in the window is counted exactly once as kept,
+  filtered out, without a drawable endpoint, or within one node. Up to 400 kept packets come
+  individually; above that they are merged into aggregates per (time slice, source node,
+  destination node, protocol) with exact counts, bytes and first/last packet number.
+* **Three loops stay separate:** the clock advances once per animation frame while playing;
+  the buffer keeps about 2 s of wall time fetched ahead; renderers draw what the player hands
+  them. Paused = no frames at all. The clock never runs past fetched data (it waits rather than
+  skipping packets).
+* **Particles** fly from source to destination node for 900 ms of wall time starting when the
+  playhead passes the packet's timestamp. Above 1,500 in flight, new packets fold into the
+  newest particle with the same edge, direction and protocol (labelled `×N`); above 3,000 they
+  are not animated but counted as "not animated". Particles to nodes hidden by a Show filter
+  or not yet observed are counted as hidden. The tallies are per batch, so
+  `drawn + hidden + not animated = kept`.
+* **Stale answers:** every async query goes through `latestOnly()` or a buffer generation;
+  seeks, filter changes and capture replacement invalidate everything in flight.
+* **Topology over time:** *Whole capture* (default), *Active in window* (the selected range or
+  a trailing window before the playhead; the worker rebuilds the graph for that range with the
+  same node ids, so positions never change), *As first observed* (nodes and edges appear at
+  their first packet in the capture; labelled as first observation, not joining).
+* **Filters:** the playback, the histogram and next/previous packet use the same protocol
+  selection and typed packet filter as the table. Graph selections and time ranges add
+  removable chips to the table; the typed filter is never rewritten.
+* **Rendering:** 2D draws the graph to an offscreen layer only when it changes and copies it
+  per frame under the particles. 3D draws particles on the 2D overlay from projected
+  positions, reusing the last projection while the camera is still (no WebGL render). Picking
+  in 3D uses the same projection, so it works while the WebGL loop is paused. If the WebGL
+  context is lost, the view switches to 2D and playback continues.
 
 ### Performance risks and mitigations
 | Risk | Mitigation (measured in docs/BENCHMARKS.md) |
@@ -270,7 +327,8 @@ cancels outstanding batches by generation number.
 | Layout cost and jank | Barnes–Hut in a worker, once per graph change; 202 nodes in ≤ 0.35 s |
 | Re-aggregation per filter | One typed-array pass: 194 ms at 1M packets |
 | Continuous WebGL rendering | Render loop paused after 1.5 s idle; disposed on capture change |
-| Large edge counts | Edge drawing is O(edges) per frame; 6,338 edges at 1M packets (not yet frame-rate measured) |
+| Large edge counts | Edge drawing is O(edges) only when the graph changes (2D offscreen layer); playback frames copy it. Measured 60 fps during 1M-packet playback, 2D and 3D |
+| Playback at high speed | Worker batches ≤ 200k packets scanned and ≤ 400 items; particles ≤ 3,000 in flight; 100× on 1M packets: batch median 45 ms in the browser, 60 fps |
 
 ### Privacy implications
 Nothing new leaves the browser: the library is served from `app/vendor/`, makes no requests,

@@ -22,7 +22,7 @@ export const DEFAULT_SETTINGS = {
   maxTopologyDevices: 150,
 };
 
-export const FLAG = { TRUNCATED: 1, MALFORMED: 2, UNSUPPORTED: 4, BYPORT: 8, UNDECODED: 16, COMMENT: 32, SNAPPED: 64 };
+export const FLAG = { TRUNCATED: 1, MALFORMED: 2, UNSUPPORTED: 4, BYPORT: 8, UNDECODED: 16, COMMENT: 32, SNAPPED: 64, NOTIME: 128 };
 
 const MAX_NAMES = 12;
 const MAX_NOTES = 6;
@@ -87,8 +87,8 @@ export class Analyzer {
     this.perSecond = new Map();       // whole second (relative) -> [pkts, bytes]
     this.problems = { malformed: new Map(), unsupported: new Map(), undecoded: new Map(), truncated: new Map() };
     this.groupMacs = []; this.groupMacIds = new Map();
-    this.counts = { bytes: 0, captured: 0, ipv4: 0, ipv6: 0, nonIp: 0, broadcast: 0, multicast: 0, snapped: 0, outOfOrder: 0, comments: 0 };
-    this.firstTs = null; this.minTs = Infinity; this.maxTs = -Infinity; this.prevTs = null;
+    this.counts = { bytes: 0, captured: 0, ipv4: 0, ipv6: 0, nonIp: 0, broadcast: 0, multicast: 0, snapped: 0, outOfOrder: 0, comments: 0, noTime: 0 };
+    this.firstTs = null; this.baseSec = 0; this.baseNs = 0; this.minTs = Infinity; this.maxTs = -Infinity; this.prevTs = null;
     this.gaps = [];                   // largest gaps between consecutive packets: [seconds, afterNo]
     this.dhcpSubnets = new Map();     // cidr -> {packet}
     this.dhcpServers = new Map();     // "ip|mac" -> {ip, mac, packets:[...], offers, acks}
@@ -131,11 +131,18 @@ export class Analyzer {
     const c = this.cols;
     c.ensure(this.n);
     const no = rec.no;
-    const ts = rec.tsSec + rec.tsNs / 1e9;
-    if (this.firstTs === null) this.firstTs = ts;
-    if (ts < this.minTs) this.minTs = ts;
-    if (ts > this.maxTs) this.maxTs = ts;
-    if (this.prevTs !== null) {
+    // Packets without a timestamp (PCAPNG Simple Packet Blocks) don't affect the time span, gaps
+    // or the per-second series; for first/last-seen bookkeeping they borrow the previous timed
+    // packet's time (they can't extend a span). They are flagged NOTIME and kept off the timeline.
+    const noTs = !!rec.noTs;
+    const ts = noTs ? (this.prevTs ?? this.firstTs ?? 0) : rec.tsSec + rec.tsNs / 1e9;
+    if (noTs) this.counts.noTime++;
+    else {
+      if (this.firstTs === null) { this.firstTs = ts; this.baseSec = rec.tsSec; this.baseNs = rec.tsNs; }
+      if (ts < this.minTs) this.minTs = ts;
+      if (ts > this.maxTs) this.maxTs = ts;
+    }
+    if (!noTs && this.prevTs !== null) {
       const gap = ts - this.prevTs;
       if (gap < 0) this.counts.outOfOrder++;
       else if (gap >= 1 && (this.gaps.length < 5 || gap > this.gaps[this.gaps.length - 1][0])) {
@@ -144,7 +151,7 @@ export class Analyzer {
         if (this.gaps.length > 5) this.gaps.length = 5;
       }
     }
-    this.prevTs = ts;
+    if (!noTs) this.prevTs = ts;
 
     c.tsSec[i] = rec.tsSec; c.tsNs[i] = rec.tsNs;
     c.len[i] = rec.origLen; c.cap[i] = rec.capLen; c.off[i] = rec.offset; c.iface[i] = rec.ifIndex;
@@ -159,6 +166,7 @@ export class Analyzer {
     if (P.undecoded) { flags |= FLAG.UNDECODED; this._problem("undecoded", P.undecoded, no); }
     if (P.byPort) flags |= FLAG.BYPORT;
     if (rec.comment) { flags |= FLAG.COMMENT; this.counts.comments++; }
+    if (noTs) flags |= FLAG.NOTIME;
     c.flags[i] = flags;
 
     const bytes = rec.origLen;
@@ -169,9 +177,11 @@ export class Analyzer {
     ps.pkts++; ps.bytes += bytes; if (P.byPort) ps.byPort++;
     const stack = P.stack.join(":") || "(none)";
     this.stacks.set(stack, (this.stacks.get(stack) || 0) + 1);
-    const sec = Math.floor(ts - this.firstTs);
-    const bucket = this.perSecond.get(sec);
-    if (bucket) { bucket[0]++; bucket[1] += bytes; } else this.perSecond.set(sec, [1, bytes]);
+    if (!noTs) {
+      const sec = Math.floor(ts - this.firstTs);
+      const bucket = this.perSecond.get(sec);
+      if (bucket) { bucket[0]++; bucket[1] += bytes; } else this.perSecond.set(sec, [1, bytes]);
+    }
 
     // ---- layer 2: devices
     let sd = -1, dd = -1;
@@ -470,7 +480,14 @@ export class Analyzer {
 
   // --------------------------------------------------------------------- output
 
-  rel(ts) { return ts - this.firstTs; }
+  rel(ts) { return ts - (this.firstTs ?? ts); }
+
+  /** Seconds since the first timed packet, at full precision (NaN for packets without a time). */
+  relTime(i) {
+    const c = this.cols;
+    if (c.flags[i] & FLAG.NOTIME) return NaN;
+    return (c.tsSec[i] - this.baseSec) + (c.tsNs[i] - this.baseNs) / 1e9;
+  }
 
   hostOut(h) {
     return { id: h.id, ip: h.ip, ver: h.ver, cls: h.cls, scope: h.scope, first: this.rel(h.first), last: this.rel(h.last),
@@ -509,11 +526,12 @@ export class Analyzer {
     const s = this.settings;
     const proto = [...this.protoStats.entries()].map(([id, v]) => ({ name: this.strings.list[id], ...v }))
       .sort((a, b) => b.pkts - a.pkts);
-    const duration = this.n ? this.maxTs - this.minTs : 0;
+    const timed = this.n - this.counts.noTime;
+    const duration = timed ? this.maxTs - this.minTs : 0;
     // Timeline: at most ~240 buckets
-    const span = this.n ? Math.max(1, Math.ceil(this.maxTs - this.firstTs) + 1) : 1;
+    const span = timed ? Math.max(1, Math.ceil(this.maxTs - this.firstTs) + 1) : 1;
     const bucketSec = Math.max(1, Math.ceil(span / 240));
-    const minSec = this.n ? Math.floor(this.minTs - this.firstTs) : 0;
+    const minSec = timed ? Math.floor(this.minTs - this.firstTs) : 0;
     const series = new Map();
     for (const [sec, [p, b]] of this.perSecond) {
       const k = Math.floor((sec - minSec) / bucketSec);
@@ -538,7 +556,7 @@ export class Analyzer {
       capture: this.meta,
       packets: this.n,
       stoppedAtLimit: this.stopped,
-      time: { first: this.firstTs, min: this.minTs, max: this.maxTs, duration, outOfOrder: this.counts.outOfOrder,
+      time: { first: this.firstTs, min: timed ? this.minTs : null, max: timed ? this.maxTs : null, duration, outOfOrder: this.counts.outOfOrder, untimed: this.counts.noTime,
               gaps: this.gaps.map(([g, after]) => ({ seconds: g, afterPacket: after })) },
       counts: { ...this.counts, hosts: this.hosts.length, devices: this.devices.length, conversations: this.convs.length, flows: this.flows.length },
       protocols: proto,

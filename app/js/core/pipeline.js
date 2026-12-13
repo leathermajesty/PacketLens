@@ -77,7 +77,7 @@ export async function packetRows(blob, an, indices) {
   const c = an.cols;
   return Array.from(indices, (i) => {
     const P = decodePacket(bytes.get(i), linktypeOf(an, i), { info: true });
-    const t = c.tsSec[i] + c.tsNs[i] / 1e9 - an.firstTs;
+    const t = an.relTime(i);
     return {
       i, no: i + 1, t,
       src: P.src || P.srcMac || "",
@@ -116,8 +116,8 @@ export async function packetDetail(blob, an, no, comments) {
   const frame = {
     key: "frame", title: `Packet ${no}: ${c.len[i]} bytes on the wire, ${c.cap[i]} bytes captured`, start: 0, len: data.length,
     fields: [
-      { label: "Arrival time (UTC)", value: isoTime(c.tsSec[i], c.tsNs[i]), start: 0, len: 0, depth: 0 },
-      { label: "Time since first packet", value: `${(c.tsSec[i] + c.tsNs[i] / 1e9 - an.firstTs).toFixed(6)} s`, start: 0, len: 0, depth: 0 },
+      { label: "Arrival time (UTC)", value: Number.isNaN(an.relTime(i)) ? "not recorded" : isoTime(c.tsSec[i], c.tsNs[i]), start: 0, len: 0, depth: 0 },
+      { label: "Time since first packet", value: Number.isNaN(an.relTime(i)) ? "no timestamp (Simple Packet Block)" : `${an.relTime(i).toFixed(6)} s`, start: 0, len: 0, depth: 0 },
       { label: "Interface", value: `${iface.index ?? 0}${iface.name ? ` (${iface.name})` : ""}, ${iface.linkName || "?"}`, start: 0, len: 0, depth: 0 },
       { label: "File offset", value: `${c.off[i]} (bytes from the start of the file)`, start: 0, len: 0, depth: 0 },
       ...(c.cap[i] < c.len[i] ? [{ label: "Snapped", value: `${c.len[i] - c.cap[i]} bytes weren't captured (snap length)`, start: 0, len: 0, depth: 0 }] : []),

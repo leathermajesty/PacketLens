@@ -13,6 +13,8 @@ export const GRAPH_LIMITS = {
   maxLocal: 150,      // local devices + internal IP endpoints drawn individually
   maxExternal: 50,    // external IP endpoints drawn individually
   expandStep: 100,    // members revealed per "expand" of a group
+  maxTotal: 1000,     // hard cap on individually drawn nodes, expansions included
+  maxPinned: 100,     // units drawn individually because the user picked them in search
 };
 
 const GROUPS = {
@@ -52,12 +54,16 @@ export function graphMapping(an, { limits = {}, expanded = {}, pinned = [] } = {
 
   const order = (a, b) => b.prio - a.prio || b.bytes - a.bytes || (a.key < b.key ? -1 : 1);
   local.sort(order); external.sort(order); mcast.sort(order);
-  const keepLocal = L.maxLocal + exp("g:local") * L.expandStep;
-  const keepExt = L.maxExternal + exp("g:ext") * L.expandStep;
-  const keepMcast = exp("g:mcast") * L.expandStep;
+  // Expansions share what's left of the hard cap after the configured limits.
+  const cap = Math.max(L.maxTotal, L.maxLocal + L.maxExternal);
+  let room = Math.max(0, cap - Math.min(local.length, L.maxLocal) - Math.min(external.length, L.maxExternal));
+  const grant = (want, avail) => { const g = Math.min(want, avail, room); room -= g; return g; };
+  const keepLocal = L.maxLocal + grant(exp("g:local") * L.expandStep, Math.max(0, local.length - L.maxLocal));
+  const keepExt = L.maxExternal + grant(exp("g:ext") * L.expandStep, Math.max(0, external.length - L.maxExternal));
+  const keepMcast = grant(exp("g:mcast") * L.expandStep, mcast.length);
   const unitNode = new Map();       // unit key -> node id
   // Units the user asked for (e.g. picked in search) are drawn individually on top of the limits.
-  const pin = new Set(pinned);
+  const pin = new Set([...pinned].slice(-L.maxPinned));
   const assign = (list, keep, group) => list.forEach((u, k) => unitNode.set(u.key, k < keep || pin.has(u.key) ? u.key : group));
   assign(local, keepLocal, "g:local");
   assign(external, keepExt, "g:ext");
@@ -83,6 +89,7 @@ export function graphMapping(an, { limits = {}, expanded = {}, pinned = [] } = {
 
   return {
     ids, index, hostNode, devNode, gmacNode, hostUnit, members, limits: L, expanded: { ...expanded }, pinned: [...pin],
+    atCap: room === 0 && Object.values(members).some((n) => n > 0),
     totals: { local: local.length, external: external.length, mcast: mcast.length },
     shown: {
       local: local.filter((u) => unitNode.get(u.key) === u.key).length,
@@ -110,7 +117,8 @@ export function dstNode(an, m, i) {
 /**
  * Aggregate packets into nodes and edges.
  * opts: { mapping, expr (filter expression), protos (array of protocol names), range: [t0, t1]
- *         seconds relative to the first packet }
+ *         seconds relative to the first timed packet (inclusive), timeIndex (TimeIndex: with a
+ *         range, only the packets inside it are read) }
  */
 export function buildGraph(an, opts = {}) {
   const m = opts.mapping || graphMapping(an, opts);
@@ -124,7 +132,8 @@ export function buildGraph(an, opts = {}) {
     strings.forEach((s, k) => { if (want.has(s.toLowerCase())) protoSet[k] = 1; });
   }
   const [t0, t1] = Array.isArray(opts.range) ? opts.range.map(Number) : [-Infinity, Infinity];
-  const base = an.firstTs ?? 0;
+  const ranged = Number.isFinite(t0) || Number.isFinite(t1);
+  const ti = opts.timeIndex || null;
 
   const pkts = new Float64Array(N), bytes = new Float64Array(N), out = new Float64Array(N), inn = new Float64Array(N);
   const first = new Float64Array(N).fill(Infinity), last = new Float64Array(N).fill(-Infinity);
@@ -132,9 +141,13 @@ export function buildGraph(an, opts = {}) {
   const edges = new Map();
   let considered = 0, unplacedPkts = 0, unplacedBytes = 0, selfPkts = 0;
 
-  for (let i = 0; i < an.n; i++) {
-    const t = c.tsSec[i] + c.tsNs[i] / 1e9 - base;
-    if (t < t0 || t > t1) continue;
+  // With a time range and an index, visit only the packets inside the range.
+  let pA = 0, pB = an.n;
+  if (ranged && ti) [pA, pB] = ti.range(t0, t1);
+  for (let q = pA; q < pB; q++) {
+    const i = ranged && ti ? ti.order[q] : q;
+    const t = an.relTime(i);                       // NaN for packets without a timestamp
+    if (ranged && !(t >= t0 && t <= t1)) continue;  // untimed packets are in no time range
     if (protoSet && !protoSet[c.proto[i]]) continue;
     if (test && !test(i)) continue;
     considered++;
@@ -145,7 +158,7 @@ export function buildGraph(an, opts = {}) {
       if (k < 0 || (dir === 1 && k === s)) continue;
       pkts[k]++; bytes[k] += len;
       if (dir === 0) out[k] += len; else inn[k] += len;
-      if (t < first[k]) first[k] = t;
+      if (t < first[k]) first[k] = t;                // NaN never compares: untimed packets don't move these
       if (t > last[k]) last[k] = t;
       const pm = protos[k];
       pm.set(c.proto[i], (pm.get(c.proto[i]) || 0) + 1);
@@ -155,7 +168,7 @@ export function buildGraph(an, opts = {}) {
     const a = Math.min(s, d), b = Math.max(s, d);
     const key = a * 1048576 + b;
     let e = edges.get(key);
-    if (!e) edges.set(key, e = { a, b, pkts: 0, bytes: 0, pktsAB: 0, pktsBA: 0, protos: new Map(), convs: new Set(), first: t, last: t });
+    if (!e) edges.set(key, e = { a, b, pkts: 0, bytes: 0, pktsAB: 0, pktsBA: 0, protos: new Map(), convs: new Set(), first: Infinity, last: -Infinity });
     e.pkts++; e.bytes += len;
     if (s === a) e.pktsAB++; else e.pktsBA++;
     e.protos.set(c.proto[i], (e.protos.get(c.proto[i]) || 0) + 1);
@@ -174,19 +187,20 @@ export function buildGraph(an, opts = {}) {
   const nodes = m.ids.map((id, k) => ({
     id, ...describe(an, m, id),
     pkts: pkts[k], bytes: bytes[k], bytesOut: out[k], bytesIn: inn[k],
-    first: pkts[k] ? first[k] : null, last: pkts[k] ? last[k] : null,
+    first: Number.isFinite(first[k]) ? first[k] : null, last: Number.isFinite(last[k]) ? last[k] : null,
     protos: topProtos(protos[k], 5),
   }));
   const edgeList = [...edges.values()].map((e) => ({
     id: `${m.ids[e.a]}~${m.ids[e.b]}`, a: m.ids[e.a], b: m.ids[e.b], pkts: e.pkts, bytes: e.bytes,
-    pktsAB: e.pktsAB, pktsBA: e.pktsBA, protos: topProtos(e.protos, 3), convIds: [...e.convs], first: e.first, last: e.last,
+    pktsAB: e.pktsAB, pktsBA: e.pktsBA, protos: topProtos(e.protos, 3), convIds: [...e.convs],
+    first: Number.isFinite(e.first) ? e.first : null, last: Number.isFinite(e.last) ? e.last : null,
   }));
   return {
     nodes, edges: edgeList,
     stats: {
       packets: an.n, considered, unplacedPkts, unplacedBytes, selfPkts,
-      totals: m.totals, shown: m.shown, members: m.members, limits: m.limits, expanded: m.expanded,
-      filtered: !!(test || protoSet || Number.isFinite(t0) || Number.isFinite(t1)),
+      totals: m.totals, shown: m.shown, members: m.members, limits: m.limits, expanded: m.expanded, atCap: m.atCap,
+      filtered: !!(test || protoSet || ranged), range: ranged ? [t0, t1] : null,
     },
   };
 }

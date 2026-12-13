@@ -176,7 +176,7 @@ async function parsePcap(src, fmt, meta, onPacket) {
   meta.interfaces.push(iface);
   src.pos += 24;
 
-  const rec = { no: 0, ifIndex: 0, linktype, tsSec: 0, tsNs: 0, capLen: 0, origLen: 0, offset: 0, comment: null };
+  const rec = { no: 0, ifIndex: 0, linktype, tsSec: 0, tsNs: 0, noTs: false, capLen: 0, origLen: 0, offset: 0, comment: null };
   const fracLimit = fmt.nanos ? 1e9 : 1e6;
   const maxCap = Math.min(LIMITS.maxPacket, Math.max(snaplen || 0, 262144));
   let badFrac = 0, overSnap = 0;
@@ -259,7 +259,7 @@ async function parsePcapng(src, meta, onPacket) {
   let le = true;
   let section = null;
   let ifaces = [];                  // interfaces of the current section
-  const rec = { no: 0, ifIndex: 0, linktype: 0, tsSec: 0, tsNs: 0, capLen: 0, origLen: 0, offset: 0, comment: null };
+  const rec = { no: 0, ifIndex: 0, linktype: 0, tsSec: 0, tsNs: 0, noTs: false, capLen: 0, origLen: 0, offset: 0, comment: null };
 
   for (;;) {
     if (!(await src.ensure(12))) {
@@ -359,7 +359,7 @@ async function parsePcapng(src, meta, onPacket) {
         rec.no = ++meta.packets;
         rec.ifIndex = iface.index;
         rec.linktype = iface.linktype;
-        rec.tsSec = sec; rec.tsNs = ns;
+        rec.tsSec = sec; rec.tsNs = ns; rec.noTs = false;
         rec.capLen = capLen;
         rec.origLen = Math.max(origLen, capLen);
         rec.offset = src.base + dataStart;
@@ -373,11 +373,11 @@ async function parsePcapng(src, meta, onPacket) {
         if (end - body < 4) throw new CaptureError("Simple Packet Block is too short.", at);
         const origLen = u32(b, body, le);
         const capLen = Math.min(origLen, end - body - 4, iface.snaplen || Infinity);
-        if (!meta.simplePackets) warn(meta, "Simple Packet Blocks carry no timestamps; their time is shown as 0.", at);
+        if (!meta.simplePackets) warn(meta, "Simple Packet Blocks carry no timestamps; those packets are listed without a time and left off the timeline.", at);
         meta.simplePackets = (meta.simplePackets || 0) + 1;
         rec.no = ++meta.packets;
         rec.ifIndex = iface.index; rec.linktype = iface.linktype;
-        rec.tsSec = 0; rec.tsNs = 0; rec.comment = null;
+        rec.tsSec = 0; rec.tsNs = 0; rec.noTs = true; rec.comment = null;
         rec.capLen = capLen; rec.origLen = Math.max(origLen, capLen);
         rec.offset = src.base + body + 4;
         iface.packets++;

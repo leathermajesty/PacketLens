@@ -37,7 +37,8 @@ The toolbar has four workspaces and a Tools menu:
 | | What you get |
 |---|---|
 | **Topology** (default) | the communication graph in 3D (WebGL) or 2D. Nodes are MAC devices, IP endpoints, gateways (observed via DHCP or inferred) and groups; size = traffic, rings = protocol mix, edges coloured by main protocol. Click to inspect (traffic, peers, device profile with evidence), double-click to focus, search any IP/MAC/name (grouped ones too), filter by protocol and internal/external/multicast, expand groups, fit, full screen, keyboard-accessible node list. Limits are explicit: by default 150 local and 50 external endpoints drawn, the rest grouped and counted |
-| **Split** | topology + packet table + details/hex. Selecting a node or edge filters the table (`node==…`); selecting a packet highlights its two ends |
+| **Time Machine** (under the topology) | replay the capture as it was recorded: play/pause, speeds 0.5×–100×, step packet by packet, jump to the first observation of a new endpoint, go to a time, skip idle stretches (says how long), zoomable traffic histogram, drag to select a range. Each recorded packet travels from its source to its destination node in its protocol's colour; busy stretches become labelled `×N` aggregates with exact counts. Click a dot to open its packet(s). Show the whole capture, only what was active in a window, or nodes as they were first observed. Offline and visual only: nothing is sent anywhere |
+| **Split** | topology + packet table + details/hex. Selecting a node or edge adds a filter chip to the table (`node==…`) without touching your own filter; selecting a packet highlights its two ends and moves the paused playhead there |
 | **Packets** | a virtualised table that stays fast at millions of packets, a filter language (`dns`, `ip==192.0.2.0/24`, `tcp and port 443 and not syn`, `name~example.com`, `flow==12`, `node==d3`, ...), and packet details with a layer tree linked to the hex dump |
 | **Overview** | packets, bytes, time span, devices, addresses, conversations, flows; traffic over time; protocol distribution; top talkers; internal vs external and *how* "internal" was decided; capture file facts with SHA-256; capture quality |
 | **Tools** | Conversations & flows (with TCP handshake state), Device list, Capture file details, Settings |
@@ -53,8 +54,9 @@ decoded*, never guessed. Protocol names that come only from a port number are ma
 **Measured performance** (Node 24, Apple M1, see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
 1 million packets (432 MB) analysed in 6.7 s, with about 130 MB of index memory.
 
-Next up are the Time Machine (timeline and playback of real packets under the topology), then
-findings and investigation. The plan is in [ROADMAP.md](ROADMAP.md) and the design in
+Playback stays at 60 fps on a 1-million-packet capture at 100× in 2D and 3D (built-in Chromium
+browser, M1); every packet is accounted for. Next up are Device Focus Mode, then findings and
+investigation. The plan is in [ROADMAP.md](ROADMAP.md) and the design in
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ### Tests
@@ -71,7 +73,8 @@ node tools/crosscheck_tcpdump.mjs tests/fixtures/protocols.pcap samples/demo.pca
 ```
 
 Benchmarks: `node --expose-gc tools/bench.mjs` (engine) and
-`node --expose-gc tools/bench_graph.mjs` (topology pipeline).
+`node --expose-gc tools/bench_graph.mjs` (topology pipeline) and
+`node --expose-gc tools/bench_timeline.mjs` (Time Machine queries).
 
 Captures in this repository are synthetic and use documentation addresses only
 (RFC 5737 / RFC 3849 / RFC 7042).
@@ -87,8 +90,9 @@ tested, in [`legacy/`](legacy/README.md), with its full documentation.
 
 ```
 app/            the browser analyzer, a static site
-  js/core/      engine: reader, decoders, columnar index, filter, graph model, layout
-  js/ui/        packet table, topology (3D/2D), overview and dialogs
+  js/core/      engine: reader, decoders, columnar index, filter, graph model, layout,
+                time index, playback (all DOM-free, tested under Node)
+  js/ui/        packet table, topology (3D/2D), timeline, overview and dialogs
   vendor/       3d-force-graph (MIT), vendored; see app/vendor/README.md
 docs/           benchmarks, deployment
 tools/          fixture generator, tcpdump cross-check, benchmarks
