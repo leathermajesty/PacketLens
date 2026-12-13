@@ -153,6 +153,31 @@ def _peer_stream(src: tuple, dst: tuple, dport: int = 7000, chunks: int = 16):
     return pkts
 
 
+def _nmap_scan(attacker: tuple, victim: tuple) -> list:
+    """What `nmap -sn 192.168.50.0/24` then `nmap -sS <victim>` looks like from the victim:
+    a burst of ARP requests for every address, then SYNs to many ports. Closed ports answer
+    with RST, open ones with SYN-ACK (which nmap then cancels with a RST of its own)."""
+    out = []
+    for i, host in enumerate(range(1, 41)):
+        out.append((i * 0.02, _arp(attacker[1], attacker[0], f"192.168.50.{host}")))
+    ports = [21, 22, 23, 25, 53, 80, 110, 135, 139, 143, 443, 445, 993, 995, 1723,
+             3306, 3389, 5900, 8080, 8443, 7000, 5000, 631, 548, 111]
+    for i, port in enumerate(ports):
+        t = 2.0 + i * 0.01
+        syn = _ip(attacker, victim) / TCP(sport=61234, dport=port, flags="S", seq=0x5eed0000,
+                                         window=1024, options=[("MSS", 1460)])
+        out.append((t, syn))
+        if port in (7000, 5000):      # AirPlay receiver ports: open on a Mac
+            out.append((t + 0.001, _ip(victim, attacker) / TCP(sport=port, dport=61234, flags="SA",
+                                                                seq=0x1000, ack=0x5eed0001)))
+            out.append((t + 0.002, _ip(attacker, victim) / TCP(sport=61234, dport=port, flags="R",
+                                                                seq=0x5eed0001)))
+        else:
+            out.append((t + 0.001, _ip(victim, attacker) / TCP(sport=port, dport=61234, flags="RA",
+                                                                seq=0, ack=0x5eed0001)))
+    return out
+
+
 def build_demo_packets(start: float = 1_700_000_000.0) -> list:
     router = (ROUTER_IP, ROUTER_MAC)
     mdns = ("224.0.0.251", "01:00:5e:00:00:fb")
@@ -211,6 +236,9 @@ def build_demo_packets(start: float = 1_700_000_000.0) -> list:
         # The iPad streaming to the TV: two other devices talking directly. Made-up captures
         # can show this; on real Wi-Fi it takes monitor mode (Step 6).
         *[(55.0 + t, pkt) for t, pkt in _peer_stream(TABLET, TV)],
+
+        # The Lab-Laptop runs nmap: first "who's up?" (ARP sweep), then a SYN scan of this Mac.
+        *[(60.0 + t, pkt) for t, pkt in _nmap_scan(NEW_LAPTOP, ME)],
     ]
     packets = []
     for offset, pkt in timeline:

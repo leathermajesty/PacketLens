@@ -199,6 +199,41 @@ class TestPresence(unittest.TestCase):
         self.t.handle(release)
         self.assertEqual(self.tv.status, "released")
 
+    def test_missed_checkin_is_retried_quickly(self):
+        self.t.handle(chatter(TV, 100))
+        self.assertIn((TV[0], TV[1]), self.t.checkin_targets(130, 30))     # quiet 30 s: ask
+        self.t.note_checkins([TV[1]], 130)
+        self.assertNotIn((TV[0], TV[1]), self.t.checkin_targets(132, 30))  # still waiting
+        self.t.tick(136)                                                    # no answer: a miss
+        self.assertEqual(self.tv.missed_checks, 1)
+        self.assertNotIn((TV[0], TV[1]), self.t.checkin_targets(137, 30))  # retry gap not over
+        self.assertIn((TV[0], TV[1]), self.t.checkin_targets(140, 30))     # 10 s later: ask again
+
+    def test_device_that_left_goes_offline_within_a_minute(self):
+        """Simulate the live loop: one check every second, nobody ever answers."""
+        self.t.handle(chatter(TV, 100))                                      # its last packet
+        for now in range(101, 200):
+            self.t.tick(now)
+            due = self.t.checkin_targets(now, 30)
+            self.t.note_checkins([mac for _ip, mac in due], now)
+            if self.tv.status == "offline":
+                break
+        self.assertEqual(self.tv.status, "offline")
+        self.assertLessEqual(now - 100, 60)
+
+    def test_answering_device_is_asked_only_every_interval(self):
+        self.t.handle(chatter(TV, 100))
+        asked = []
+        for now in range(101, 200):
+            self.t.tick(now)
+            due = self.t.checkin_targets(now, 30)
+            if due:
+                asked.append(now)
+                self.t.note_checkins([TV[1]], now)
+                self.t.handle(reply(TV, now + 0.2))                          # answers at once
+        self.assertEqual(asked, [130, 161, 192])
+        self.assertEqual(self.tv.missed_checks, 0)
+
     def test_checkin_targets_skip_recent_and_self(self):
         self.t.handle(chatter(TV, 100))
         self.assertNotIn((TV[0], TV[1]), self.t.checkin_targets(110, 30))   # talked 10s ago

@@ -114,6 +114,7 @@ function describePresence(d, clock) {
   if (d.role === "self") return "Online · capturing";
   if (d.status === "offline") return `Offline since ${fmtTime(d.left_at)} · ${d.missed_checks} check-ins unanswered`;
   if (d.status === "released") return `Left ${fmtTime(d.left_at)} · said goodbye (DHCP Release)`;
+  if (d.missed_checks) return `Not answering · ${d.missed_checks} of 3 check-ins missed, asking again`;
   if (d.status === "idle") return `Idle · quiet for ${ago(clock - d.last_active).replace(" ago", "")}, still answers`;
   return `Online · seen ${ago(Math.max(0, clock - d.last_seen))}`;
 }
@@ -275,8 +276,8 @@ function renderDevices(s) {
     it.kind.textContent = d.kind || d.vendor || "";
     it.kind.hidden = !(d.kind || d.vendor);
     it.how.textContent = describeOrigin(d);
-    it.presence.className = `presence st-${d.status}`;
-    it.presence.textContent = describePresence(d, s.clock);
+    it.presence.className = `presence st-${d.status}${d.missed_checks && d.status !== "offline" && d.status !== "released" ? " missing" : ""}${d.scan ? " scanning" : ""}`;
+    it.presence.textContent = d.scan ? `Possible network scan · ${scanTitles(d.scan)}` : describePresence(d, s.clock);
     const match = deviceMatches(d);
     it.li.hidden = !match;
     shown += match;
@@ -319,6 +320,8 @@ const topo = {
   labels: true,         // false on big networks: only notable nodes keep their labels
   clock: 0,
   hl: new Set(),        // highlighted node keys (selected device, hovered row, packet ends)
+  pins: new Map(),      // key -> {fx, fy}: nodes you dragged (fractions of width/height)
+  dragging: null,       // key of the node being dragged right now
   animStart: 0,         // nodes glide from (fx, fy) to (tx, ty) between animStart and animEnd
   animEnd: 0,
   fallback: null,
@@ -334,7 +337,7 @@ const LEFT_NOTABLE = 600;        // ...a departure for 10 min (big networks only
 // Notable devices are always drawn on their own, with a label, on the outer ring:
 // the ones this tool is about (joined, left) plus the router, this Mac and the selection.
 function notable(d) {
-  if (d.role !== "device" || d.mac === view.deviceMac || isFresh(d.mac)) return true;
+  if (d.role !== "device" || d.mac === view.deviceMac || isFresh(d.mac) || d.scan) return true;
   if (d.origin === "joined" && topo.clock - d.joined_at < JOINED_NOTABLE) return true;
   return (d.status === "offline" || d.status === "released") && topo.clock - d.left_at < LEFT_NOTABLE;
 }
@@ -381,17 +384,85 @@ function makeItem(d, from) {
     title: svgEl("title"),
   };
   g.append(...Object.values(parts));
-  if (d.mac === GROUP_KEY) {
-    g.addEventListener("click", () => setExpanded(true));
-    g.style.cursor = "pointer";
-  } else if (d.mac !== "__router__") {
-    g.addEventListener("click", () => selectDevice(d.mac));
-    g.style.cursor = "pointer";
-  }
   const line = svgEl("line", { class: "link" });
   topo.links.append(line);
   topo.nodes.append(g);
-  return { g, line, ...parts, r: 0, x: from.x, y: from.y, fx: from.x, fy: from.y, tx: from.x, ty: from.y };
+  const it = { g, line, ...parts, r: 0, x: from.x, y: from.y, fx: from.x, fy: from.y, tx: from.x, ty: from.y };
+  makeDraggable(it, d.mac);
+  g.addEventListener("click", () => {
+    if (it.dragged) { it.dragged = false; return; }   // that was a drag, not a click
+    if (d.mac === GROUP_KEY) setExpanded(true);
+    else if (d.mac !== "__router__") selectDevice(d.mac);
+  });
+  return it;
+}
+
+// ------------------------------------------------------------------ dragging
+
+// Drag any node (router included) to where you want it. It stays there - even across
+// reloads - until "Reset layout". Positions are stored as fractions of the map's size,
+// so they survive resizing the window.
+const LAYOUT_KEY = "packetlens.layout";
+const DRAG_THRESHOLD = 4;        // px of movement before a press counts as a drag
+
+function loadPins() {
+  try { return new Map(Object.entries(JSON.parse(localStorage.getItem(LAYOUT_KEY)) || {})); } catch { return new Map(); }
+}
+
+function savePins() {
+  try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(Object.fromEntries(topo.pins))); } catch { /* fine */ }
+  $("topo-reset").hidden = topo.pins.size === 0;
+}
+
+function svgPoint(e) {
+  const rect = topo.svg.getBoundingClientRect();
+  return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+}
+
+function makeDraggable(it, key) {
+  // Classic drag: press on the node, then follow the pointer on the whole window, so a
+  // fast move or a release outside the node never loses the drag.
+  it.g.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const p0 = svgPoint(e);
+    const start = { px: p0.x, py: p0.y, x: it.x, y: it.y, moving: false };
+
+    const move = (ev) => {
+      const p = svgPoint(ev);
+      const dx = p.x - start.px;
+      const dy = p.y - start.py;
+      if (!start.moving && Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
+      if (!start.moving) {
+        start.moving = true;
+        topo.dragging = key;
+        it.g.classList.add("dragging");
+        topo.nodes.append(it.g);                   // bring to front while dragging
+      }
+      const pad = (it.r || 20) + 4;
+      const x = Math.min(topo.w - pad, Math.max(pad, start.x + dx));
+      const y = Math.min(topo.h - pad, Math.max(pad, start.y + dy));
+      it.x = it.fx = it.tx = x;
+      it.y = it.fy = it.ty = y;
+      topo.animEnd = 0;                               // stop any glide; draw this frame now
+      tick();
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      if (!start.moving) return;                      // a plain click: the click handler runs
+      it.dragged = true;                              // swallow the click that may follow...
+      setTimeout(() => { it.dragged = false; }, 0);   // ...but only that one
+      it.g.classList.remove("dragging");
+      topo.dragging = null;
+      topo.pins.set(key, { fx: +(it.x / topo.w).toFixed(4), fy: +(it.y / topo.h).toFixed(4) });
+      savePins();
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+  });
 }
 
 function ringRadii(r, labels) {
@@ -457,7 +528,7 @@ function styleItem(it) {
   const d = it.d;
   setRadius(it, d.role === "router" ? 34 : d.role === "group" ? 30 : topo.r);
   const quiet = !topo.labels && !notable(d);
-  const state = `role-${d.role} origin-${d.origin} st-${d.status}${isFresh(d.mac) ? " fresh" : ""}`;
+  const state = `role-${d.role} origin-${d.origin} st-${d.status}${isFresh(d.mac) ? " fresh" : ""}${d.scan ? " scanning" : ""}`;
   it.g.setAttribute("class", `node ${state}${quiet ? " quiet" : ""}${topo.hl.has(d.mac) ? " hl" : ""}`);
   it.line.setAttribute("class", `link ${state} t${trafficLevel(d.bps || 0)}`);
 }
@@ -606,9 +677,12 @@ function relayout() {
   topo.labels = density.labels;
   for (const it of topo.items.values()) if (it.d) styleItem(it);
   const targets = layoutTargets();
+  for (const [mac, pin] of topo.pins) {              // dragged nodes stay where you put them
+    if (targets.has(mac)) targets.set(mac, { x: pin.fx * topo.w, y: pin.fy * topo.h });
+  }
   for (const [mac, t] of targets) {
     const it = topo.items.get(mac);
-    if (!it) continue;
+    if (!it || mac === topo.dragging) continue;      // don't yank a node out of your hand
     it.fx = it.x;         // glide from wherever the node is now...
     it.fy = it.y;
     it.tx = t.x;          // ...to its new place
@@ -689,7 +763,7 @@ const LOG_EMPTY = {
   all: "Nothing yet. DHCP and ARP steps will appear here as they're captured.",
   joins: "No joins yet. Reconnect a phone to this Wi-Fi to watch the DHCP steps.",
   leaves: "Nobody has left yet. A device that stops answering check-ins will show here.",
-  alerts: "No alerts. A rogue DHCP server, a refused request or an unconfirmed join would show here.",
+  alerts: "No alerts. A network scan, a rogue DHCP server, a refused request or an unconfirmed join would show here.",
 };
 const logView = { filter: "all" };
 
@@ -760,6 +834,40 @@ function detectJoins(s) {
     }
   }
   knownStatus = statuses;
+
+  const scanners = new Map((s.scanners || []).map((sc) => [sc.key, sc.findings.length]));
+  if (knownScanners) {
+    for (const sc of s.scanners || []) {
+      if ((knownScanners.get(sc.key) || 0) >= sc.findings.length) continue;
+      const d = sc.mac && s.devices.find((x) => x.mac === sc.mac);
+      toast(`Possible network scan: ${d ? deviceName(d) : sc.ip}`, `${scanTitles(sc)} · ${sc.ip || ""}`, "warn");
+    }
+  }
+  knownScanners = scanners;
+}
+
+let knownScanners = null;         // scanner key -> how many behaviours it showed
+
+function scanTitles(sc) {
+  return sc.findings.map((f) => f.title).join(", ");
+}
+
+function scanSection(sc) {
+  const box = el("div", "dd-scan");
+  const ul = el("ul");
+  for (const f of sc.findings) {
+    const li = el("li");
+    li.append(el("strong", null, f.title), ` · ${f.text} within a minute`,
+              el("time", null, ` (last ${fmtTime(f.last)})`));
+    ul.append(li);
+  }
+  box.append(ul);
+  for (const h of sc.hints) box.append(el("p", "dd-sub", `Fingerprint: ${h}`));
+  box.append(el("p", "dd-sub",
+    "Normal devices talk to a few hosts and ports. Touching many of them in a minute is what " +
+    "nmap and similar tools do. It can be harmless (a network app, a printer search, you running " +
+    "nmap): check whose device this is."));
+  return section("Possible network scan", box);
 }
 
 function toast(title, detail, kind = "") {
@@ -1168,6 +1276,7 @@ function renderDeviceDetail(s) {
 
   if (trafficView.mac !== d.mac || Date.now() - trafficView.fetchedAt > 1800) refreshTraffic(d.mac);
   const grid = el("div", "dd-grid");
+  if (d.scan) grid.append(scanSection(d.scan));
   grid.append(section("Who is it?", identity), trafficSection(d, s), section("Activity", activity),
               section("History", ol));
   const note = el("p", "dd-note",
@@ -1208,7 +1317,7 @@ function renderStats(s) {
     ["idle", count("idle"), "idle", "Quiet, but still answering ARP check-ins", () => setDeviceFilter("idle")],
     ["offline", count("offline", "released"), "offline", "Stopped answering, or said goodbye", () => setDeviceFilter("offline")],
     ["joined", devs.filter((d) => d.origin === "joined").length, "joined", "Seen joining via DHCP while PacketLens was running", () => setDeviceFilter("joined")],
-    ["alerts", alerts, alerts === 1 ? "alert" : "alerts", "Warnings: rogue DHCP, refused or unconfirmed joins", () => setLogFilter("alerts")],
+    ["alerts", alerts, alerts === 1 ? "alert" : "alerts", "Warnings: network scans, rogue DHCP, refused or unconfirmed joins", () => setLogFilter("alerts")],
     ["rate", pps >= 10 ? Math.round(pps) : pps.toFixed(1), "pkt/s", "Packets per second reaching this Mac", null],
   ];
   const box = $("stats");
@@ -1259,6 +1368,14 @@ $("dev-sort").addEventListener("change", (e) => {
   dl.sort = e.target.value;
   if (lastState) renderDevices(lastState);
 });
+topo.pins = loadPins();
+$("topo-reset").hidden = topo.pins.size === 0;
+$("topo-reset").addEventListener("click", () => {
+  topo.pins.clear();
+  savePins();
+  relayout();
+});
+
 function setExpanded(on) {
   topo.expanded = on;
   rerender();

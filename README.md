@@ -56,7 +56,8 @@ Wi-Fi (en0) ──► sniffer (scapy) ┤   (ARP + DHCP)     ├─► local web
   one (more than 12 devices) only the router, this Mac and devices that **joined or left
   recently** are drawn, and everything else folds into one **"N quiet devices"** bubble.
   Click the bubble to expand it, click any dot for its name, MAC and details, *Collapse* to fold
-  it back. Only devices with a known name get a label; MAC addresses appear only on the selected
+  it back. **Drag** any node, the router included, to arrange the map your way; it stays
+  there (even after a reload) until *Reset layout*. Only devices with a known name get a label; MAC addresses appear only on the selected
   device.
 - **Devices** list: search by name, IP, MAC, vendor or type; filter by status; sort by IP,
   recent activity or name. Click a device for its details.
@@ -166,11 +167,23 @@ So PacketLens tracks presence itself:
 |---|---|
 | **Online** | Sent something in the last 60 s |
 | **Idle** | Quiet for 60 s+, but still answers our ARP check-ins (e.g. a phone with the screen off) |
-| **Offline** | Didn't answer 3 check-ins in a row (~1.5 min with the default 30 s interval) |
+| **Offline** | Didn't answer 3 check-ins in a row: about 1 minute after its last packet |
 | **Left** | Sent a DHCP Release |
 
 A **check-in** is an ARP "who has 192.168.1.x? tell *me*" sent to each device that's been
-quiet for 30 s. It is broadcast, because phones in power-save mode only wake for broadcasts on schedule; unicast frames to a sleeping phone wait at the router. Every connected device must answer ARP, so silence is a strong sign it is gone.
+quiet for 30 s. If it doesn't answer within 5 s, it's asked again every 10 s, and the device
+list says *Not answering · 1 of 3 check-ins missed* meanwhile. The timeline for a phone that
+switches Wi-Fi off:
+
+| Seconds after its last packet | What happens |
+|---|---|
+| 0–30 | Nothing: plenty of devices are quiet for half a minute |
+| 30 | First check-in. No answer by 35 → *1 of 3 missed* |
+| 40, 50 | Asked again. No answers → *2 of 3*, then *3 of 3* |
+| ~55 | **Offline**: the node fades, "left the network" in the log, a *Device left* pop-up |
+
+`--checkin 15` shortens the first wait (≈ 40 s in total); `--checkin 0` turns check-ins off,
+and then only a DHCP Release can mark a device as gone. It is broadcast, because phones in power-save mode only wake for broadcasts on schedule; unicast frames to a sleeping phone wait at the router. Every connected device must answer ARP, so silence is a strong sign it is gone.
 The tracker watches for our own questions in the capture and waits 5 s for any packet back. It
 only counts *our* questions, because replies to the router's ARP requests go to the router and
 never reach us. Any packet from an offline device brings it straight back online.
@@ -183,7 +196,7 @@ Only monitor mode sees the actual "goodbye" frame.
 1. Run `.venv/bin/python -m packetlens`.
 2. On your phone: Settings → Wi-Fi → *Forget this network*, then reconnect with the password.
 3. Watch the Join activity log go Discover → Request → ACK/ARP, and the phone appear in green.
-4. Turn the phone's Wi-Fi off. About 1.5 minutes later it fades to *Offline* with
+4. Turn the phone's Wi-Fi off. About a minute later it fades to *Offline* with
    "left the network". Turn Wi-Fi back on and it returns.
 
 To see the same packets in Wireshark, use the display filter `dhcp || arp`. The demo capture is
@@ -224,6 +237,45 @@ delivered to you (unlike an old Ethernet hub). Monitor mode (Step 6) captures mo
 - **Personal hotspot:** the phone becomes the router (172.20.10.x) and may not forward other
   clients' broadcasts to you, so joins can be harder to see than on a home router.
 
+### Spotting a network scan (nmap and friends)
+
+Ordinary devices talk to a handful of hosts and ports. A scanner touches *many* of them in
+a short time, and most of its attempts fail. PacketLens keeps a one-minute sliding window per
+source and per behaviour, and raises an alert when one goes over its threshold:
+
+| Alert | Behaviour | Fires at (per minute) | Typical cause |
+|---|---|---|---|
+| **ARP sweep** | ARP "who has?" for many different IPs | 20 addresses | `nmap -sn 192.168.1.0/24`, `arp-scan`, `netdiscover` |
+| **Ping sweep** | ICMP echo requests to many LAN hosts | 10 hosts | `nmap -sn -PE`, `fping -g` |
+| **Host sweep** | TCP/UDP attempts to many LAN hosts | 15 hosts | scanning one port across the network |
+| **Port scan** | attempts on many ports of one host | 15 ports | `nmap -sS`, `-sT`, `-sU` |
+| **Failed connections** | many refusals coming back (TCP RST, ICMP port unreachable) | 20 refusals | closed ports answering a scan |
+| **Connection burst** | a flood of TCP SYNs to the LAN | 100 SYNs | aggressive scans, SYN floods |
+| **Stealth scan** | TCP packets with NULL, FIN-only or Xmas flags | 5 packets | `nmap -sN`, `-sF`, `-sX` |
+
+On top of that it recognises **nmap's fingerprint**: its SYN-scan probes use a TCP window of
+1024–4096 with only an MSS option, which real operating systems don't send.
+
+When a device is flagged, its node gets a pulsing red ring (it's never folded into the
+quiet-devices bubble), its row says *Possible network scan · Port scan*, a pop-up appears, the
+**Alerts** tab gets an entry, and the device details open with a *Possible network scan*
+section listing what it did. The mark clears 5 minutes after the last alert.
+
+Not counted, so they don't cause false alarms: this Mac's own ARP scan and check-ins, the
+router asking "who has?" for its clients, ARP probes and announcements from devices joining,
+and connections to servers on the internet (many connections to a *few* hosts is browsing,
+not scanning). A scan spread over many minutes (`nmap -T0`/`-T1`) stays under the thresholds:
+that's the trade-off for not shouting at every busy laptop.
+
+**What can be seen on Wi-Fi:** ARP requests are broadcasts, so an ARP sweep by *any* device
+on your network shows up. Port scans and pings are unicast: PacketLens sees them when they
+target this Mac (or in a replayed capture or monitor mode). nmap's default discovery on a
+local network is an ARP sweep, so a scanner is usually caught at that first step.
+
+**Try it** on your own network: from another device of yours, run
+`nmap -sn 192.168.1.0/24` (an ARP sweep), then `nmap <this Mac's IP>` (a port scan), and watch
+the device turn red. The demo (`--demo`) shows the Lab-Laptop doing both.
+
 ## Project layout
 
 ```
@@ -234,12 +286,13 @@ packetlens/
   tracker.py    the device list: "joined with an IP" rule, presence, names, IP history
   vendors.py    MAC vendor lookup (OUI) and "looks like" guesses
   traffic.py    per-device rates, protocol mix and conversations (who talks to whom)
+  scans.py      scan detection: sweeps, port scans, failed connections, nmap fingerprints
   packets.py    packet table rows + Wireshark-style layer details and hex dump
   engine.py     live capture / replay, packet buffer, feeds the tracker
   server.py     local web server + live updates
   demo.py       made-up example network
   web/          dashboard (HTML, CSS, JS - no internet needed)
-tests/          unit tests (device tracker, packet decoding, traffic stats)
+tests/          unit tests (device tracker, packet decoding, traffic stats, scan detection)
 samples/        demo capture
 ```
 
@@ -261,6 +314,7 @@ Run the tests:
   talking to each other, busiest device, per-device sparkline / protocol mix / conversations
 - [ ] **Step 6:** monitor mode: the WPA2 4-way handshake ("device entered the right password")
   and deauthentication frames ("device disconnected" - or a deauth attack)
-- [ ] **Step 7:** attack detection: ARP spoofing, port scans, rogue DHCP
+- [ ] **Step 7:** attack detection: ~~port scans~~ (done: ARP/ping/host sweeps, port scans,
+  failed connections, SYN bursts, stealth scans, nmap fingerprint), ARP spoofing, rogue DHCP
 
 Only capture and scan networks you own or have permission to test.

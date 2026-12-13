@@ -48,6 +48,7 @@ PENDING_TIMEOUT = 60.0      # seconds to wait for confirmation after a DHCP Requ
 IDLE_AFTER = 60.0           # quiet this long -> "idle"
 ARP_REPLY_TIMEOUT = 5.0     # a check-in with no answer after this long is a miss
 OFFLINE_AFTER_MISSES = 3    # this many misses in a row -> "offline"
+RETRY_GAP = 10.0            # after a miss, ask again this soon (not a whole interval later)
 LOG_SIZE = 300
 WARN_REPEAT = 300.0         # repeat the same "rogue DHCP" warning at most every 5 minutes
 IP_HISTORY = 10             # IP addresses remembered per device
@@ -133,6 +134,7 @@ class DeviceTracker:
     devices: dict[str, Device] = field(default_factory=dict)
     pending: dict[str, PendingJoin] = field(default_factory=dict)
     probes: dict[str, float] = field(default_factory=dict)  # mac -> when we asked "are you there?"
+    last_probe: dict[str, float] = field(default_factory=dict)  # mac -> when we last asked
     log: deque = field(default_factory=lambda: deque(maxlen=LOG_SIZE))
     clock: float = 0.0                                       # newest time we know about
 
@@ -342,10 +344,31 @@ class DeviceTracker:
         return before != self._changes
 
     def checkin_targets(self, now: float, quiet_for: float) -> list[tuple[str, str]]:
-        """(ip, mac) of devices that have been quiet for `quiet_for` seconds and need a check-in."""
-        return [(d.ip, d.mac) for d in self.devices.values()
-                if d.role != "self" and d.ip and d.mac not in self.probes
-                and now - d.last_seen >= quiet_for]
+        """(ip, mac) of devices that need a check-in right now.
+
+        A device gets its first check-in after `quiet_for` seconds of silence. If it misses
+        one, it's asked again every RETRY_GAP seconds, so a device that really left goes
+        offline about quiet_for + 25 s after its last packet, not three whole intervals later.
+        Offline devices are still asked every `quiet_for` seconds, to notice them coming back.
+        """
+        out = []
+        for d in self.devices.values():
+            if d.role == "self" or not d.ip or d.mac in self.probes or now - d.last_seen < quiet_for:
+                continue
+            retrying = d.missed_checks and d.status not in ("offline", "released")
+            gap = RETRY_GAP if retrying else quiet_for
+            last = self.last_probe.get(d.mac)
+            if last is None or now - last >= gap:
+                out.append((d.ip, d.mac))
+        return out
+
+    def note_checkins(self, macs, now: float) -> None:
+        """Live mode: the check-ins were just sent. Start waiting for answers straight away,
+        rather than when the capture sees our own ARP requests a moment later."""
+        for mac in macs:
+            if mac in self.devices:
+                self.probes.setdefault(mac, now)
+                self.last_probe[mac] = now
 
     # ------------------------------------------------------------ DHCP
 
@@ -427,6 +450,7 @@ class DeviceTracker:
                            if d.ip == target_ip and d.role != "self"), None)
             if target:
                 self.probes.setdefault(target.mac, ts)
+                self.last_probe[target.mac] = max(self.last_probe.get(target.mac, 0.0), ts)
             return
 
         # A device that just got an IP probes (sender 0.0.0.0) then announces it.

@@ -18,6 +18,7 @@ from .packets import dissect, summarize
 from .scanner import arp_scan, send_arp_checkins
 from .tracker import DeviceTracker
 from .traffic import TrafficStats
+from .scans import ScanDetector
 
 BUFFER_SIZE = 2000    # packets kept in memory for the table and the detail view
 MAX_REPLAY_GAP = 3.0  # don't wait longer than this between replayed packets
@@ -28,6 +29,19 @@ REQUIRED_FILTER = "arp or (udp and (port 67 or port 68))"
 def effective_filter(user_filter: str | None) -> str | None:
     """A user capture filter, widened so ARP and DHCP always get through."""
     return f"({user_filter}) or {REQUIRED_FILTER}" if user_filter else None
+
+
+class _Names:
+    """IP -> device name, looked up only when an alert needs one (not for every packet)."""
+
+    def __init__(self, tracker):
+        self.tracker = tracker
+
+    def get(self, ip, default=None):
+        for d in self.tracker.devices.values():
+            if d.ip == ip:
+                return d.hostname or ("this Mac" if d.role == "self" else "the router" if d.role == "router" else ip)
+        return default
 
 
 class Engine:
@@ -48,6 +62,7 @@ class Engine:
         self.tracker = DeviceTracker(router_ip=net.gateway_ip, router_mac=net.gateway_mac,
                                      self_ip=net.ip, self_mac=net.mac, subnet=net.cidr)
         self.traffic = TrafficStats()     # who talks how much, and with whom
+        self.scans = ScanDetector(subnet=net.cidr)   # who is probing the network
         self.capture = {"running": False, "error": None, "packets": 0, "finished": False,
                         "filter": self.capture_filter or "", "decode_errors": 0,
                         "buffer": BUFFER_SIZE}
@@ -88,7 +103,27 @@ class Engine:
                 self.capture["decode_errors"] += 1
             self.traffic.note(ts, summary["src_mac"], summary["dst_mac"], summary["length"],
                               summary["proto"], self.tracker.devices)
+            try:
+                alerts = self.scans.note(pkt, ts, self.tracker.self_mac, self.tracker.router_mac,
+                                         _Names(self.tracker))
+            except Exception:  # noqa: BLE001
+                alerts = []
+                self.capture["decode_errors"] += 1
+            for a in alerts:
+                self._report_scan(a)
             self.cond.notify_all()
+
+    def _report_scan(self, a: dict) -> None:
+        t = self.tracker
+        if a["mac"] == t.self_mac:
+            who = "This Mac"
+        elif a["mac"] in t.devices:
+            who = t._label(a["mac"])
+        else:
+            who = a["ip"] or a["key"]
+        t._say(a["last"], "warn", f"Possible network scan: {who} {a['text']} in the last minute  "
+                                  f"[{a['title']}]", a["mac"])
+        self.version += 1
 
     def packets_since(self, after: int, limit: int = 500) -> list[dict]:
         """Summaries of packets numbered above `after` (oldest first, at most `limit`)."""
@@ -143,18 +178,21 @@ class Engine:
             threading.Thread(target=self._presence_loop, name="presence", daemon=True).start()
 
     def _presence_loop(self) -> None:
-        """Every second: let check-ins time out. Every `checkin_interval`: send new ones."""
-        next_checkin = time.time() + (self.checkin_interval or 0)
+        """Every second: let check-ins time out, and send the ones that are due.
+
+        The tracker decides who is due: devices quiet for `checkin_interval` seconds, and
+        devices that missed a check-in (re-asked every few seconds until they answer or
+        count as offline)."""
         while not self._stop.wait(1.0):
             now = time.time()
             with self.cond:
                 if self.tracker.tick(now):
                     self._changed()
-                due = self.presence["checkins"] and now >= next_checkin
-                targets = self.tracker.checkin_targets(now, self.checkin_interval) if due else []
-            if not due:
+                targets = (self.tracker.checkin_targets(now, self.checkin_interval)
+                           if self.presence["checkins"] else [])
+                self.tracker.note_checkins([mac for _ip, mac in targets], now)
+            if not targets:
                 continue
-            next_checkin = now + self.checkin_interval
             try:
                 send_arp_checkins(self.net.iface, self.net.mac, self.net.ip, targets)
                 self.presence.update(last_run=now, sent=len(targets), error=None)
@@ -236,8 +274,10 @@ class Engine:
             now = tracked["clock"] or time.time()     # packet time when replaying, wall time live
             self.traffic.prune(now)
             rates = self.traffic.rates(now)
+            scanners = self.scans.active(now)
             for d in tracked["devices"]:
                 d["pps"], d["bps"] = rates.get(d["mac"], (0, 0))
+                d["scan"] = scanners.get(d["mac"])
             return {
                 "version": self.version,
                 "source": self.source,
@@ -248,5 +288,6 @@ class Engine:
                 "scan": dict(self.scan),
                 "presence": dict(self.presence),
                 "conversations": self.traffic.conversations(now),
+                "scanners": list(scanners.values()),
                 **tracked,
             }

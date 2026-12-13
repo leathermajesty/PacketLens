@@ -199,7 +199,11 @@ button.stat:hover { border-color: var(--existing); color: var(--text); }
 .presence { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
 .presence::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--joined); flex: none; }
 .presence.st-idle::before { background: var(--router); }
+.presence.missing { color: var(--router); }
+.presence.missing::before { background: var(--router); animation: live 1.2s infinite; }
 .presence.st-offline::before, .presence.st-released::before { background: var(--faint); }
+.presence.scanning { color: var(--warn); }
+.presence.scanning::before { background: var(--warn); animation: live 1s infinite; }
 .device-body { min-width: 0; flex: 1; }
 .device-top { display: flex; justify-content: space-between; gap: 8px; }
 .device-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -254,6 +258,10 @@ button.stat:hover { border-color: var(--existing); color: var(--text); }
 .node.role-self .body { stroke: var(--self); fill: color-mix(in srgb, var(--self) 10%, var(--panel)); }
 .node.origin-joined .body { stroke: var(--joined); fill: color-mix(in srgb, var(--joined) 10%, var(--panel)); }
 .node.hl .body { stroke-width: 5; }
+#topo { user-select: none; -webkit-user-select: none; }
+#topo .node { cursor: grab; touch-action: none; }
+#topo .node.dragging { cursor: grabbing; }
+#topo .node.dragging .body { stroke-width: 5; filter: drop-shadow(0 4px 10px rgba(0, 0, 0, .35)); }
 .node:hover .body { stroke-width: 4.5; }
 /* Keep the map calm: MACs only on the selected / hovered node; on big networks,
    names only on notable nodes (joined, offline, selected) and on hover. */
@@ -270,6 +278,13 @@ button.stat:hover { border-color: var(--existing); color: var(--text); }
 .link.role-group { stroke-width: 3; }
 .node.st-idle { opacity: .8; }
 .node.st-offline, .node.st-released { opacity: .38; }
+.node.scanning .body { stroke: var(--warn); stroke-width: 4; }
+.node.scanning .pulse { stroke: var(--warn); animation: pulse 1.4s ease-out infinite; transform-box: fill-box; transform-origin: center; }
+.link.scanning { stroke: var(--warn); stroke-dasharray: 3 5; animation: flow .6s linear infinite; }
+.dd-scan { border-left: 3px solid var(--warn); padding: 2px 0 2px 10px; font-size: 12.5px; }
+.dd-scan ul { margin: 0 0 6px; padding-left: 16px; }
+.dd-scan strong { color: var(--warn); }
+.dd-scan time { color: var(--faint); }
 .node.st-offline .body, .node.st-released .body { stroke: var(--faint); stroke-dasharray: 5 4; fill: var(--panel); }
 .node.st-offline .pulse, .node.st-released .pulse { display: none; }
 .node .inner { font: 600 13px var(--mono); fill: var(--text); }
@@ -433,6 +448,8 @@ table.packets { width: 100%; border-collapse: collapse; table-layout: fixed; fon
 }
 .toast strong { display: block; }
 .toast.leave { border-left-color: var(--faint); }
+.toast.warn { border-left-color: var(--warn); }
+.toast.warn strong { color: var(--warn); }
 @keyframes toast-in { from { transform: translateY(8px); opacity: 0; } }
 
 /* ---------- smaller screens ---------- */
@@ -459,3 +476,4 @@ table.packets { width: 100%; border-collapse: collapse; table-layout: fixed; fon
   .legend { display: none; }
   table.packets { min-width: 680px; }  /* scroll sideways inside the card, not the page */
 }
+.dd-grid > .dd-section:has(.dd-scan) { grid-column: 1 / -1; }
