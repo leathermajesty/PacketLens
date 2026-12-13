@@ -123,9 +123,34 @@ as well as by tests. Numbers: [docs/BENCHMARKS.md](docs/BENCHMARKS.md#time-machi
 - In Split, the 2D view keeps its camera from the wider Topology view; press Fit.
 - Frame rates are from the app's built-in browser (Chromium) on one machine.
 
-## Redesign Phase 3B: Device Focus Mode ⬜
-Single click on a device animates into its neighbourhood (camera, enlarged focus node and
-partners, faded rest), double click opens the investigation details; works during playback.
+## Redesign Phase 3B: Device Focus Mode ✅
+
+Checked in the browser (sample capture and a 170k-packet capture, 2D and 3D) as well as by
+tests (`tests/js/focus.test.mjs`). Numbers: [docs/BENCHMARKS.md](docs/BENCHMARKS.md#device-focus-mode).
+
+| Item | Status |
+|---|---|
+| Single click on a node: eased 600 ms transition; camera centres the neighbourhood (beside the details panel), node and partners drawn 1.6× larger, partners on rings around it in their original directions, links highlighted, the rest faded; labels with an IP / MAC line | ✅ 2D and 3D (rings face the 3D camera) |
+| Partners only from edges drawn after the protocol, scope and time-window filters; partner ↔ partner edges shown; nothing invented | ✅ |
+| Click another node: transition from the current on-screen state (no jump, one transition at a time; rapid clicks retarget) | ✅ |
+| Click an edge in the neighbourhood: its traffic in the panel, focus kept, edge emphasised | ✅ |
+| Double click: investigate: Split with the node's packets, profile expanded, focus kept | ✅ |
+| Empty space, Esc or **Reset view**: back to the exact layout positions, sizes and camera | ✅ (identical positions; identical 3D overlay pixels) |
+| 1 hop / 2 hops, Hide others (isolate) | ✅ |
+| Many partners: the 40 largest placed, the rest in one counted “+N” marker; click it (or Place all) to place everyone on more rings | ✅ |
+| Layout never re-run, layout positions never written; the 3D library only syncs object positions (it stops before any simulation tick) | ✅ |
+| Reduced-motion preference: instant transitions | ✅ |
+| Playback: position kept, particles follow the arranged nodes, table chip (`node==`) synced, typed filter untouched; in *Active in window* mode the neighbourhood follows the playhead | ✅ |
+| Focus enlargement labelled (status line and panel: same factor for all, relative sizes still follow traffic) | ✅ |
+| Opening another capture or switching 2D/3D: focus cleared / re-applied without animation | ✅ |
+
+**Known limitations (Phase 3B):**
+- Second-hop nodes sit on a band near their first-hop partner; when several crowd together,
+  some labels are dropped by collision avoidance (hover shows them).
+- In the narrow Split graph the details panel covers part of the neighbourhood; collapse it
+  with “–”.
+- While focused, nodes can't be dragged (positions are arranged, not the layout).
+- Leaving *Hide others* in 3D costs one frame of about 65 ms (the library rebuilds visibility).
 
 ## Redesign Phase 4: Findings and investigation ⬜
 Passive, offline detection (scans, ARP anomalies, unexpected DHCP servers, IP conflicts, failed

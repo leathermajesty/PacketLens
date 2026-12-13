@@ -176,6 +176,7 @@ app/                       static site: deploy this folder as-is
     playback.js            playback clock, batch prefetch buffer, latest-only requests
     player.js              playback controller: clock + buffer + particles (no DOM)
     service.js             the worker's request handler (DOM-free, tested under Node)
+    focus.js               device focus mode: neighbourhood, ring targets, eased motion
   js/ui/                   DOM code only
     packets.js             virtualised packet table + details + hex
     graphview.js           topology: 3D/2D renderers, particles, search, filters, details panel
@@ -319,6 +320,19 @@ styles are blocked and supplied from `app.css` instead. The 2D mode is our own c
   positions, reusing the last projection while the camera is still (no WebGL render). Picking
   in 3D uses the same projection, so it works while the WebGL loop is paused. If the WebGL
   context is lost, the view switches to 2D and playback continues.
+
+### Device Focus Mode (Phase 3B)
+`core/focus.js` is DOM-free and tested under Node. `neighbourhood()` takes the drawn graph's
+own edges (after every filter) and returns direct partners (by traffic), optional second-hop
+nodes and the real edges among them. `focusTargets()` keeps the node where the layout put it
+and places partners on up to three rings (more if the user asks to place everyone) in their
+original directions, in the camera's screen plane in 3D. Beyond 40, the smallest partners fold
+into one counted marker. `FocusMotion` interpolates display positions and sizes with an
+ease-in-out curve; the renderers read positions only through it. It never writes the layout's
+positions, so leaving focus is exact. A new target starts from the current display state, so
+there is never more than one transition. In 3D the library's engine is only asked to copy
+object positions (`cooldownTicks(0)` stops it before any simulation tick); sizes are mesh
+scales. Cameras are saved on entering focus and restored on leaving.
 
 ### Performance risks and mitigations
 | Risk | Mitigation (measured in docs/BENCHMARKS.md) |

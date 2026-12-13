@@ -118,6 +118,25 @@ seek (packets processed) median 0.5 ms, max 37 ms (n = 44); histogram zoom media
 max 17.7 ms (n = 10); 100× batch median 45 ms, max 177 ms (n = 5). Switching to *Active in
 window* rebuilt the window graph in 42–120 ms.
 
+## Device Focus Mode
+
+Built-in browser pane (Chromium), Apple M1, visible window, frame intervals counted with
+`requestAnimationFrame` over 1 s per action. Transitions are 600 ms (eased).
+
+| Capture / graph | Action | 2D fps · median · worst frame | 3D fps · median · worst frame |
+|---|---|---|---|
+| Sample (7 drawn nodes) | enter / switch / leave | 60 · 16.7 ms · 18 ms | 60 · 16.7 ms · 22–65 ms (65 ms once, leaving *Hide others*) |
+| 170,000 packets, 71 drawn nodes, hub with 71 partners (40 placed, 31 folded) | enter | 63 · 16.7 ms · 21.5 ms | 62 · 16.7 ms · 24.6 ms |
+| | place all 71 | 63 · 16.6 ms · 17.6 ms | – |
+| | switch to another node | 62 · 16.7 ms · 18.3 ms | 63 · 16.7 ms · 17.5 ms |
+| | playback at 10× while focused | 61 · 16.7 ms · 18.4 ms | 62 · 16.6 ms · 17.1 ms |
+| | leave | 62 · 16.7 ms · 17.6 ms | 62 · 16.7 ms · 16.9 ms |
+
+- Measured transition lengths: 558–600 ms. Six selections 80 ms apart never moved a node more
+  than 12.6 layout units between two frames (no jumps).
+- After leaving, every node's display position is the layout's own position object, and the 3D
+  overlay was pixel-identical to before focusing.
+
 ## Not measured yet
 
 - **Other browsers and slower machines.** All frame rates are from Chromium on an M1.

@@ -8,10 +8,15 @@
 // Time Machine: packets are drawn as particles from source to destination node at the moment
 // the playback clock passes their recorded timestamp (core/player.js decides what and when; this
 // file only draws). Node positions and the camera never change because of playback.
+//
+// Focus mode (core/focus.js): a single click on a node animates into its neighbourhood. Display
+// positions and sizes are an overlay interpolated to and from the layout's own positions, which
+// are never written, so leaving focus restores the layout exactly. The layout never re-runs.
 
 import { el, fill, fmtBytes, fmtNum, fmtDuration, plural, protoVar, cssVar, dataTable } from "./dom.js";
 import { deviceProfile } from "./views.js";
 import { latestOnly, STALE } from "../core/playback.js";
+import { neighbourhood, focusTargets, FocusMotion, FOCUS_MS, FOCUS_SCALE, FOCUS_LIMIT, reducedMotion, easeInOutCubic as ease } from "../core/focus.js";
 
 const PREF_KEY = "packetlens.graph";
 
@@ -24,6 +29,8 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     sel: null,                                    // {type: "node"|"edge", id} | {type: "packet", no, a, b}
     hover: null, mode: prefs.mode, gen: 0, layoutMs: null,
     time: { mode: "all", t: 0, range: null, sig: "" },   // Time Machine: what the topology shows over time
+    focus: null,                                  // {id, hops, isolate, limit, nb, targets} while focused
+    investigate: null,                            // node id whose profile opens expanded (double click)
   };
   let player = null;           // set by setPlayer(); provides particles + progress()
   const graphQ = latestOnly((body) => request("graph", body));
@@ -41,6 +48,7 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
   const fitBtn = el("button", { class: "btn small", title: "Fit everything in view (F)" }, "Fit");
   const listBtn = el("button", { class: "btn small", title: "All nodes as a keyboard-accessible table" }, "List");
   const fsBtn = el("button", { class: "btn small", title: "Full screen" }, "⛶");
+  const resetBtn = el("button", { class: "btn small primary", hidden: true, title: "Leave focus and restore the graph (Esc)" }, "Reset view");
   const status = el("div", { class: "gv-status gv-box" });
   const panelBody = el("div", { class: "gv-panel-body" });
   const panelToggle = el("button", { class: "btn small", "aria-expanded": "true", title: "Collapse details" }, "–");
@@ -50,7 +58,7 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     panelBody);
   const view = el("div", { class: "gv", tabindex: "-1" }, stage,
     el("div", { class: "gv-labels" }, overlay),
-    el("div", { class: "gv-top" }, el("div", { class: "gv-search" }, searchIn, results), modeSeg, popBtn, fitBtn, listBtn, fsBtn),
+    el("div", { class: "gv-top" }, el("div", { class: "gv-search" }, searchIn, results), modeSeg, popBtn, fitBtn, listBtn, fsBtn, resetBtn),
     pop, note, status, panel, tipEl);
   fill(root, view);
 
@@ -61,6 +69,7 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
   });
   popBtn.addEventListener("click", () => { pop.hidden = !pop.hidden; popBtn.setAttribute("aria-expanded", String(!pop.hidden)); });
   fitBtn.addEventListener("click", () => renderer?.fit());
+  resetBtn.addEventListener("click", () => select(null));
   listBtn.addEventListener("click", showList);
   fsBtn.addEventListener("click", () => {
     if (document.fullscreenElement) document.exitFullscreen();
@@ -69,7 +78,7 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
   document.addEventListener("fullscreenchange", () => renderer?.resize());
   view.addEventListener("keydown", (e) => {
     if (e.target.tagName === "INPUT") return;
-    if (e.key === "Escape") { select(null); pop.hidden = true; }
+    if (e.key === "Escape") { if (!pop.hidden) pop.hidden = true; else select(null); }
     if (e.key === "f" || e.key === "F") renderer?.fit();
   });
 
@@ -111,7 +120,6 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       await rebuild();
       select({ type: "node", id: r.unit });
     } else if (r.node) select({ type: "node", id: r.node });
-    renderer?.focus(st.sel?.id);
   }
 
   // --------------------------------------------------------------- mode
@@ -216,7 +224,7 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     g.range = range;
     computeVisible();
     if (st.sel?.type === "node" && !g.byId.has(st.sel.id)) st.sel = null;
-    if (redraw) { renderer?.update(); renderPanel(); }
+    if (redraw) { focusAfterChange(); renderer?.update(); renderPanel(); }
   }
 
   /** Which nodes / edges are drawn: scope checkboxes, protocol / window counts, progressive time. */
@@ -255,7 +263,7 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     if (st.time.mode === "progressive") {
       const now = performance.now();
       clearTimeout(progT);
-      const run = () => { progLast = performance.now(); if (computeVisible()) { renderer?.update(); renderPanel(); } };
+      const run = () => { progLast = performance.now(); if (computeVisible()) { focusAfterChange(); renderer?.update(); renderPanel(); } };
       if (now - progLast > 200) run(); else progT = setTimeout(run, 200);
     } else if (st.time.mode === "window" && !st.time.range) {
       const now = performance.now();
@@ -281,9 +289,11 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
           renderer = create2D();
         }
       } else renderer = create2D();
+      motion = new FocusMotion(st.pos[st.mode]);
       renderer.update();
       renderer.fit(true);
-    } else renderer.update();
+      if (st.focus) retarget({ ms: 0, saveCamera: true });   // same focus, new renderer: no animation
+    } else { focusAfterChange(); renderer.update(); }
     renderPanel();
   }
 
@@ -292,14 +302,97 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     renderer?.dispose(); renderer = null;
     layoutWorker?.terminate(); layoutWorker = null; layoutPending.clear();
     st.graph = st.base = null;
+    st.focus = null; st.sel = null; st.investigate = null;
+    motion = new FocusMotion(st.pos[st.mode]);
+    renderFocusBar();
   }
 
   // ------------------------------------------------------------ selection
-  function select(sel, { silent = false } = {}) {
+  /** Change the selection. A node selection focuses on it (animated); nothing selected leaves
+   *  focus; an edge inside the focused neighbourhood keeps the focus. */
+  function select(sel, { silent = false, keepFocus = false } = {}) {
+    if (sel?.type === "node" && !keepFocus && renderer && st.graph?.visible.has(sel.id)) { focusOn(sel.id, { silent }); return; }
+    if (!keepFocus && st.focus && !(sel?.type === "edge" && st.focus.nb?.edges.has(sel.id))) leaveFocus();
+    if (sel?.type !== "node" || sel.id !== st.investigate) st.investigate = null;
     st.sel = sel;
     renderer?.update();
     renderPanel();
     if (!silent) onSelect?.(sel && sel.type !== "packet" ? filterFor(sel) : null, labelFor(sel));
+  }
+
+  // ------------------------------------------------------------ focus mode
+  let motion = new FocusMotion(st.pos[st.mode]);
+  const posOf = (id) => motion.get(id);
+  const scaleOf = (id) => motion.scale(id);
+  const focusMs = (ms) => (reducedMotion() ? 0 : ms);
+
+  /** Animate into `id`'s neighbourhood (or from one neighbourhood to the next). */
+  function focusOn(id, { ms = FOCUS_MS, silent = false } = {}) {
+    const g = st.graph;
+    if (!g || !renderer || !g.visible.has(id)) return;
+    const prev = st.focus;
+    st.focus = { id, hops: prev?.hops || 1, isolate: prev?.isolate || false, limit: FOCUS_LIMIT };
+    select({ type: "node", id }, { keepFocus: true, silent });
+    retarget({ ms, saveCamera: !prev });
+  }
+  /** Recompute the neighbourhood and move there. The camera keeps its viewing direction. */
+  function retarget({ ms = FOCUS_MS, camera = true, saveCamera = false } = {}) {
+    const f = st.focus, g = st.graph;
+    if (!f || !g || !renderer) return;
+    if (!g.visible.has(f.id)) { leaveFocus(); return; }
+    f.nb = neighbourhood(g, f.id, { hops: f.hops });
+    f.targets = focusTargets(f.nb, st.pos[st.mode], { dims: st.mode, basis: renderer.basis?.() || null, limit: f.limit });
+    f.sig = [...f.nb.nodes].sort().join(",");
+    const t = focusMs(ms);
+    if (saveCamera) renderer.saveCamera();
+    motion.go(f.targets, { ms: t });
+    if (camera) { f.camR = f.targets.radius; renderer.focusCamera([...f.targets.pos.values()], t); }
+    renderer.animate(t);
+    renderFocusBar();
+    renderPanel();
+  }
+  /** Back to the layout and the camera from before focusing. */
+  function leaveFocus({ ms = FOCUS_MS } = {}) {
+    if (!st.focus) return;
+    st.focus = null;
+    const t = focusMs(ms);
+    motion.go(null, { ms: t });
+    renderer?.restoreCamera(t);
+    renderer?.animate(t);
+    renderFocusBar();
+  }
+  /** The drawn graph changed (filters, time window, progressive time): follow the new
+   *  neighbourhood, gently; the camera only moves if the picture's size changed a lot. */
+  function focusAfterChange() {
+    const f = st.focus; if (!f || !st.graph) return;
+    if (!st.graph.visible.has(f.id)) { st.sel = null; leaveFocus(); return; }
+    const nb = neighbourhood(st.graph, f.id, { hops: f.hops });
+    if ([...nb.nodes].sort().join(",") === f.sig) { f.nb = nb; return; }
+    const before = f.camR || 1;
+    retarget({ ms: 400, camera: false });
+    const r = f.targets.radius || 1;
+    if (r > before * 1.25 || r < before * 0.6) { f.camR = r; renderer.focusCamera([...f.targets.pos.values()], focusMs(400)); }
+  }
+  /** The "+N" marker: give every partner its own place (more rings). */
+  function showAllPartners() { if (!st.focus) return; st.focus.limit = Infinity; retarget({ ms: 450 }); renderPanel(); }
+  function setFocusOpt(k, v) { if (!st.focus) return; st.focus[k] = v; if (k === "hops") st.focus.limit = FOCUS_LIMIT; retarget({ ms: 450 }); renderer?.update(); renderPanel(); }
+  /** Double click: the device in detail: its packets in Split, its profile expanded. */
+  function investigate(id) {
+    if (st.focus?.id !== id) focusOn(id);
+    st.investigate = id;
+    renderPanel();
+    const sel = { type: "node", id };
+    onShowPackets(filterFor(sel), labelFor(sel));
+  }
+  function renderFocusBar() {
+    resetBtn.hidden = !st.focus;
+    if (st.graph) renderStatus();
+  }
+  /** One line of address under a focused node's name (IP if the name isn't one). */
+  function addrLine(n) {
+    if (n.kind === "group") return "";
+    if (n.kind === "device") return n.ips?.length && n.ips[0] !== n.label ? n.ips[0] : n.mac !== n.label ? n.mac : "";
+    return n.sub && n.sub !== n.label ? n.sub : "";
   }
   function labelFor(sel) {
     const g = st.graph;
@@ -327,7 +420,20 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
   /** Is this node / edge emphasised by the current selection? null = nothing selected. */
   function focusSets() {
     const s = st.sel, g = st.graph;
-    if (!s || !g) return null;
+    if (!g) return null;
+    if (st.focus?.nb) {
+      const F = st.focus, nodes = new Set(F.nb.nodes), edges = new Set(F.nb.edges);
+      let selEdge = null;
+      if (s?.type === "edge") selEdge = s.id;
+      if (s?.type === "packet") {
+        if (s.a) nodes.add(s.a);
+        if (s.b) nodes.add(s.b);
+        const e = s.a && s.b && g.edges.find((x) => (x.a === s.a && x.b === s.b) || (x.a === s.b && x.b === s.a));
+        if (e) { edges.add(e.id); selEdge = e.id; }
+      }
+      return { nodes, edges, primary: F.id, isolate: F.isolate, selEdge, focus: true };
+    }
+    if (!s) return null;
     const nodes = new Set(), edges = new Set();
     if (s.type === "node") {
       nodes.add(s.id);
@@ -372,6 +478,10 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
   /** Which labels to draw: selection first, then gateways, then by traffic until `budget`. */
   function labelOrder(budget) {
     const g = st.graph, f = focusSets();
+    if (st.focus?.targets) {
+      const F = st.focus, L = F.targets.labelled;
+      return [F.id, ...F.nb.hop1.map((p) => p.id), ...F.nb.hop2.map((p) => p.id)].filter((id) => L.has(id));
+    }
     const out = [];
     if (f) for (const id of f.nodes) out.push(id);
     const rest = g.nodes.filter((n) => g.visible.has(n.id) && !(f && f.nodes.has(n.id)))
@@ -394,14 +504,18 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     const ctx = layer.getContext("2d");
     const cam = { x: 0, y: 0, k: 1 };
     let W = 0, H = 0, dpr = 1, raf = 0, dirty = true;
+    let camAnim = null, savedCam = null;
     const P = () => st.pos[2];
 
     function resize() {
       const r = stage.getBoundingClientRect();
       dpr = window.devicePixelRatio || 1;
+      const changed = Math.abs(W - r.width) > 40 || Math.abs(H - r.height) > 40;
       W = Math.max(1, r.width); H = Math.max(1, r.height);
       canvas.width = layer.width = Math.round(W * dpr); canvas.height = layer.height = Math.round(H * dpr);
       canvas.style.width = `${W}px`; canvas.style.height = `${H}px`;
+      // A much smaller or larger stage (Split, full screen): keep the focused neighbourhood framed.
+      if (changed && st.focus?.targets) camTo(camFor([...st.focus.targets.pos.values()], 4, 190), 0);
       draw();
     }
     const ro = new ResizeObserver(resize);
@@ -412,13 +526,22 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     function draw() { dirty = true; schedule(); }
     function schedule() { cancelAnimationFrame(raf); raf = requestAnimationFrame(compose); }
     function compose() {
+      // Focus transitions: display positions and the camera ease towards their targets.
+      let moving = false;
+      if (camAnim) {
+        const u = camAnim.ms ? Math.min(1, (performance.now() - camAnim.t0) / camAnim.ms) : 1, e = ease(u), a = camAnim.from, b = camAnim.to;
+        cam.x = a.x + (b.x - a.x) * e; cam.y = a.y + (b.y - a.y) * e; cam.k = a.k * Math.pow(b.k / a.k, e);
+        if (u >= 1) camAnim = null; else moving = true;
+        dirty = true;
+      }
+      if (!motion.done) { motion.step(); dirty = true; if (!motion.done) moving = true; }
       if (dirty) { dirty = false; paint(); }
       screen.setTransform(1, 0, 0, 1, 0, 0);
       screen.clearRect(0, 0, canvas.width, canvas.height);
       screen.drawImage(layer, 0, 0);
       screen.setTransform(dpr, 0, 0, dpr, 0, 0);
-      const pos = P();
-      drawParticles(screen, (id) => { const p = pos.get(id); return p ? toScreen(p[0], p[1]) : null; }, W, H);
+      drawParticles(screen, (id) => { const p = posOf(id); return p ? toScreen(p[0], p[1]) : null; }, W, H);
+      if (moving) raf = requestAnimationFrame(compose);
     }
 
     function paint() {
@@ -426,31 +549,44 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, W, H);
       const f = focusSets();
-      const pos = P();
       // edges
       ctx.lineCap = "round";
       for (const e of g.edges) {
         if (!g.edgeVisible.has(e.id)) continue;
-        const pa = pos.get(e.a), pb = pos.get(e.b);
-        if (!pa || !pb) continue;
         const on = !f || f.edges.has(e.id);
+        if (!on && f?.isolate) continue;
+        const pa = posOf(e.a), pb = posOf(e.b);
+        if (!pa || !pb) continue;
         const [x1, y1] = toScreen(pa[0], pa[1]), [x2, y2] = toScreen(pb[0], pb[1]);
-        ctx.globalAlpha = on ? (f ? 0.9 : 0.45) : 0.06;
+        ctx.globalAlpha = on ? (f ? 0.9 : 0.45) : f?.focus ? 0.04 : 0.06;
         ctx.strokeStyle = edgeColor(e);
-        ctx.lineWidth = (0.6 + 2.2 * Math.log10(1 + e.pkts) / Math.log10(1 + g.maxEdge)) * (f && on ? 1.4 : 1);
+        ctx.lineWidth = (0.6 + 2.2 * Math.log10(1 + e.pkts) / Math.log10(1 + g.maxEdge)) * (f && on ? 1.4 : 1) * (f?.selEdge === e.id ? 2 : 1);
         ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
       }
       // nodes
       const zs = Math.max(0.55, Math.min(1.8, Math.sqrt(cam.k)));
       for (const n of g.nodes) {
         if (!g.visible.has(n.id)) continue;
-        const p = pos.get(n.id); if (!p) continue;
-        const [x, y] = toScreen(p[0], p[1]);
-        const r = nodeRadius(n) * zs;
-        if (x < -r - 10 || y < -r - 10 || x > W + r + 10 || y > H + r + 10) continue;
         const on = !f || f.nodes.has(n.id);
-        ctx.globalAlpha = on ? 1 : 0.13;
+        if (!on && f?.isolate) continue;
+        const sc = scaleOf(n.id); if (sc < 0.05) continue;
+        const p = posOf(n.id); if (!p) continue;
+        const [x, y] = toScreen(p[0], p[1]);
+        const r = nodeRadius(n) * zs * sc;
+        if (x < -r - 10 || y < -r - 10 || x > W + r + 10 || y > H + r + 10) continue;
+        ctx.globalAlpha = on ? 1 : f?.focus ? 0.08 : 0.13;
         drawNode2D(ctx, n, x, y, r, f?.primary === n.id || st.hover === n.id);
+      }
+      // focus: partners folded into one "+N" marker (smallest traffic first to fold)
+      const more = st.focus?.targets?.more;
+      if (more) {
+        const [x, y] = toScreen(more.at[0], more.at[1]);
+        ctx.globalAlpha = 1;
+        ctx.beginPath(); ctx.arc(x, y, 13, 0, Math.PI * 2);
+        ctx.fillStyle = pal.panel; ctx.fill();
+        ctx.setLineDash([3, 3]); ctx.lineWidth = 1.5; ctx.strokeStyle = pal.accent; ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle = pal.text; ctx.font = "600 10px system-ui, sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.fillText(`+${fmtNum(more.count)}`, x, y);
       }
       // labels
       ctx.globalAlpha = 1;
@@ -458,20 +594,28 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       ctx.textAlign = "center"; ctx.textBaseline = "top";
       const occupied = [];
       const budget = Math.round(Math.min(400, 12 * cam.k * cam.k + 8));
+      const focused = !!st.focus;
       for (const id of labelOrder(budget)) {
-        const n = g.byId.get(id), p = pos.get(id);
-        if (!n || !p || !g.visible.has(id)) continue;
+        const n = g.byId.get(id), p = posOf(id);
+        if (!n || !p || !g.visible.has(id) || scaleOf(id) < 0.05) continue;
         const [x, y] = toScreen(p[0], p[1]);
-        const r = nodeRadius(n) * zs;
-        const text = shortLabel(n);
-        const w = ctx.measureText(text).width, bx = x - w / 2 - 2, by = y + r + 3;
+        const r = nodeRadius(n) * zs * scaleOf(id);
+        const text = shortLabel(n), sub = focused ? addrLine(n) : "";
+        ctx.font = focused && id === st.focus.id ? "600 12px system-ui, sans-serif" : "11px system-ui, sans-serif";
+        const w = Math.max(ctx.measureText(text).width, sub ? ctx.measureText(sub).width : 0), lh = sub ? 27 : 14;
+        const bx = x - w / 2 - 2, by = y + r + 3;
         if (bx > W || by > H || bx + w < 0 || by < -14) continue;
-        if (occupied.some((o) => bx < o[2] && bx + w + 4 > o[0] && by < o[3] && by + 14 > o[1])) continue;
-        occupied.push([bx, by, bx + w + 4, by + 14]);
+        if (occupied.some((o) => bx < o[2] && bx + w + 4 > o[0] && by < o[3] && by + lh > o[1])) continue;
+        occupied.push([bx, by, bx + w + 4, by + lh]);
         ctx.lineWidth = 3; ctx.strokeStyle = pal.bg; ctx.strokeText(text, x, by);
         ctx.fillStyle = f && !f.nodes.has(id) ? pal.faint : pal.text;
         ctx.fillText(text, x, by);
+        if (sub) {
+          ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+          ctx.strokeText(sub, x, by + 13); ctx.fillStyle = pal.muted; ctx.fillText(sub, x, by + 13);
+        }
       }
+      ctx.font = "11px system-ui, sans-serif";
     }
 
     function drawNode2D(c, n, x, y, r, strong) {
@@ -514,23 +658,26 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     }
 
     function hit(sx, sy) {
-      const g = st.graph, pos = P(); if (!g) return null;
+      const g = st.graph; if (!g) return null;
       const ph = hitParticle(sx, sy);
       if (ph) return ph;
+      const more = st.focus?.targets?.more;
+      if (more) { const [x, y] = toScreen(more.at[0], more.at[1]); if (Math.hypot(x - sx, y - sy) < 16) return { type: "more" }; }
+      const f = focusSets(), iso = f?.isolate;
       const zs = Math.max(0.55, Math.min(1.8, Math.sqrt(cam.k)));
       let best = null, bestD = Infinity;
       for (const n of g.nodes) {
-        if (!g.visible.has(n.id)) continue;
-        const p = pos.get(n.id); if (!p) continue;
+        if (!g.visible.has(n.id) || (iso && !f.nodes.has(n.id)) || scaleOf(n.id) < 0.05) continue;
+        const p = posOf(n.id); if (!p) continue;
         const [x, y] = toScreen(p[0], p[1]);
-        const d = Math.hypot(x - sx, y - sy), r = nodeRadius(n) * zs + 5;
+        const d = Math.hypot(x - sx, y - sy), r = nodeRadius(n) * zs * scaleOf(n.id) + 5;
         if (d < r && d < bestD) { best = { type: "node", id: n.id }; bestD = d; }
       }
       if (best) return best;
       // edges: distance to segment
       for (const e of g.edges) {
-        if (!g.edgeVisible.has(e.id)) continue;
-        const pa = pos.get(e.a), pb = pos.get(e.b);
+        if (!g.edgeVisible.has(e.id) || (iso && !f.edges.has(e.id))) continue;
+        const pa = posOf(e.a), pb = posOf(e.b);
         const [x1, y1] = toScreen(pa[0], pa[1]), [x2, y2] = toScreen(pb[0], pb[1]);
         const dx = x2 - x1, dy = y2 - y1, L2 = dx * dx + dy * dy || 1;
         const t = Math.max(0, Math.min(1, ((sx - x1) * dx + (sy - y1) * dy) / L2));
@@ -546,7 +693,8 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       canvas.setPointerCapture(e.pointerId);
       const r = canvas.getBoundingClientRect(), sx = e.clientX - r.left, sy = e.clientY - r.top;
       const h = hit(sx, sy);
-      drag = { sx, sy, x: cam.x, y: cam.y, moved: false, node: h?.type === "node" ? h.id : null, hit: h };
+      drag = { sx, sy, x: cam.x, y: cam.y, moved: false, node: h?.type === "node" && !st.focus ? h.id : null, hit: h };
+      camAnim = null;
       if (!drag.node) canvas.classList.add("panning");
     });
     canvas.addEventListener("pointermove", (e) => {
@@ -573,9 +721,12 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       canvas.classList.remove("panning");
       if (!d || d.moved) return;
       if (d.hit?.type === "particle") { onParticle?.(d.hit.p); return; }
-      const now = performance.now(), id = d.hit?.id || null;
-      if (id && lastClick.id === id && now - lastClick.t < 350) { focus(id); lastClick = { t: 0, id: null }; return; }
-      lastClick = { t: now, id };
+      if (d.hit?.type === "more") { showAllPartners(); return; }
+      // Double click = the same spot twice: the first click already starts the camera moving, so
+      // what's under the pointer can change between the two clicks.
+      const now = performance.now(), id = d.hit?.type === "node" ? d.hit.id : null;
+      if (lastClick.id && now - lastClick.t < 400 && Math.hypot(d.sx - lastClick.x, d.sy - lastClick.y) < 8) { investigate(lastClick.id); lastClick = { t: 0, id: null }; return; }
+      lastClick = { t: now, id, x: d.sx, y: d.sy };
       select(d.hit || null);
     });
     canvas.addEventListener("pointerleave", () => { tipEl.hidden = true; if (st.hover) { st.hover = null; draw(); } });
@@ -583,6 +734,7 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       e.preventDefault();
       const r = canvas.getBoundingClientRect(), sx = e.clientX - r.left, sy = e.clientY - r.top;
       const [wx, wy] = toWorld(sx, sy);
+      camAnim = null;
       cam.k = Math.max(0.05, Math.min(12, cam.k * Math.exp(-e.deltaY * 0.0015)));
       cam.x = wx - (sx - W / 2) / cam.k; cam.y = wy - (sy - H / 2) / cam.k;
       draw();
@@ -595,28 +747,27 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       if (e.key === "-") { cam.k = Math.max(0.05, cam.k / 1.25); draw(); }
     });
 
-    function bounds(ids) {
-      const pos = P();
+    function bounds(pts) {
       let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-      for (const id of ids) { const p = pos.get(id); if (!p) continue; x0 = Math.min(x0, p[0]); y0 = Math.min(y0, p[1]); x1 = Math.max(x1, p[0]); y1 = Math.max(y1, p[1]); }
+      for (const p of pts) { if (!p) continue; x0 = Math.min(x0, p[0]); y0 = Math.min(y0, p[1]); x1 = Math.max(x1, p[0]); y1 = Math.max(y1, p[1]); }
       return Number.isFinite(x0) ? [x0, y0, x1, y1] : null;
     }
-    function fitTo(ids, maxK = 3) {
-      const b = bounds(ids); if (!b) return;
+    /** The camera that frames these points, leaving room for the details panel and labels. */
+    function camFor(pts, maxK = 3, margin = 80) {
+      const b = bounds(pts); if (!b) return null;
       const r = stage.getBoundingClientRect();
       W = r.width || W; H = r.height || H;
-      const padR = panel.hidden || panel.classList.contains("collapsed") ? 0 : 340;
+      let padR = panel.hidden || panel.classList.contains("collapsed") ? 0 : 340;
+      if (W - padR - margin < 200) padR = 0;          // narrow (Split): the panel overlaps anyway
       const w = Math.max(40, b[2] - b[0]), h = Math.max(40, b[3] - b[1]);
-      cam.k = Math.min(maxK, Math.min((W - padR - 80) / w, (H - 110) / h));
-      cam.x = (b[0] + b[2]) / 2 + padR / 2 / cam.k; cam.y = (b[1] + b[3]) / 2 + 10 / cam.k;
-      draw();
+      const k = Math.max(0.05, Math.min(maxK, Math.min((W - padR - Math.min(margin, W / 3)) / w, (H - Math.min(margin, H / 3) - 30) / h)));
+      return { k, x: (b[0] + b[2]) / 2 + padR / 2 / k, y: (b[1] + b[3]) / 2 + 10 / k };
     }
-    function focus(id) {
-      if (!id) return;
-      const g = st.graph;
-      const ids = [id, ...(g.adj.get(id) || []).flatMap((e) => [e.a, e.b])];
-      if (!st.sel || st.sel.id !== id) select({ type: "node", id });
-      fitTo(ids, 4);
+    function camTo(c, ms) {
+      if (!c) return;
+      if (ms > 0) camAnim = { from: { ...cam }, to: c, t0: performance.now(), ms };
+      else { camAnim = null; Object.assign(cam, c); }
+      draw();
     }
 
     resize();
@@ -624,8 +775,12 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       kind: "2d",
       update() { palette(); draw(); },
       frame() { schedule(); },
-      fit() { fitTo(st.graph ? [...st.graph.visible] : []); },
-      focus,
+      fit(instant) { camTo(camFor(st.graph ? [...st.graph.visible].filter((id) => scaleOf(id) >= 0.05).map(posOf) : []), instant ? 0 : focusMs(450)); },
+      saveCamera() { savedCam = { ...(camAnim ? camAnim.to : cam) }; },
+      restoreCamera(ms) { if (savedCam) camTo(savedCam, ms); savedCam = null; },
+      // Labels with an address line need more room around the outer ring.
+      focusCamera(pts, ms) { camTo(camFor(pts, 4, 190), ms); },
+      animate() { draw(); },
       resize,
       dispose() { cancelAnimationFrame(raf); ro.disconnect(); stage.replaceChildren(); },
     };
@@ -659,9 +814,9 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     let raf = 0, idleT = 0, running = true;
 
     function data() {
-      const g = st.graph, pos = st.pos[3];
+      const g = st.graph;
       objs.nodes = g.nodes.filter((n) => g.visible.has(n.id)).map((n) => {
-        const p = pos.get(n.id) || [0, 0, 0];
+        const p = posOf(n.id) || [0, 0, 0];
         return { id: n.id, d: n, x: p[0], y: p[1], z: p[2], fx: p[0], fy: p[1], fz: p[2] };
       });
       const vis = new Set(objs.nodes.map((n) => n.id));
@@ -674,18 +829,32 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
         .nodeOpacity(0.95)
         .linkColor((o) => (f && !f.edges.has(o.id) ? pal.border : edgeColor(o.e)))
         .linkOpacity(f ? 0.55 : 0.35)
-        .linkWidth((o) => (f && f.edges.has(o.id) ? 1.2 : 0));
+        .linkWidth((o) => (f && f.edges.has(o.id) ? (f.selEdge === o.id ? 2.4 : 1.2) : 0))
+        .nodeVisibility((o) => !f?.isolate || f.nodes.has(o.id))
+        .linkVisibility((o) => !f?.isolate || f.edges.has(o.id));
       wake();
+    }
+    /** Copy the focus display positions and sizes onto the scene. The library's engine is only
+     *  asked to sync object positions: with cooldownTicks(0) it stops before any layout tick. */
+    function applyMotion() {
+      for (const o of objs.nodes) {
+        const p = posOf(o.id);
+        o.x = o.fx = p[0]; o.y = o.fy = p[1]; o.z = o.fz = p[2];
+        o.__threeObj?.scale.setScalar(Math.max(1e-4, scaleOf(o.id)));
+      }
+      fg.d3ReheatSimulation();
     }
 
     // Picking from our own projected positions (the library only picks inside its render loop,
     // which is paused when idle; that made the first click after a pause miss).
     let lastClick = { t: 0, id: null }, down = null;
-    function clickThing(h) {
-      if (h.type === "particle") { onParticle?.(h.p); return; }
+    function clickThing(h, x, y) {
       const now = performance.now();
-      if (lastClick.id === h.id && now - lastClick.t < 350) { focus(h.id); lastClick = { t: 0, id: null }; return; }
-      lastClick = { t: now, id: h.id };
+      if (lastClick.id && now - lastClick.t < 400 && Math.hypot(x - lastClick.x, y - lastClick.y) < 8) { investigate(lastClick.id); lastClick = { t: 0, id: null }; return; }
+      if (!h) { lastClick = { t: 0, id: null }; select(null); return; }
+      if (h.type === "particle") { onParticle?.(h.p); return; }
+      if (h.type === "more") { showAllPartners(); return; }
+      lastClick = { t: now, id: h.type === "node" ? h.id : null, x, y };
       select(h);
     }
     const local = (e) => { const r = box.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
@@ -703,8 +872,7 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       const d = down; down = null;
       if (!d || d.moved || e.button !== 0) return;
       const [x, y] = local(e);
-      const h = pick3(x, y);
-      if (h) clickThing(h); else select(null);
+      clickThing(pick3(x, y), x, y);
     }, { capture: true });
     box.addEventListener("pointerleave", () => { tipEl.hidden = true; if (st.hover) { st.hover = null; paintOverlay(); } });
     let proj = new Map();
@@ -714,12 +882,15 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       const focal = r.height / 2 / Math.tan((cam.fov * Math.PI) / 360);
       const m = cam.matrixWorld.elements, dir = [-m[8], -m[9], -m[10]];   // viewing direction
       proj = new Map();
+      const f = focusSets();
       for (const o of objs.nodes) {
+        const sc = scaleOf(o.id);
+        if (sc < 0.05 || (f?.isolate && !f.nodes.has(o.id))) continue;
         const s = fg.graph2ScreenCoords(o.x, o.y, o.z);
         const dist = Math.hypot(o.x - cp.x, o.y - cp.y, o.z - cp.z);
         if (!Number.isFinite(s.x) || dist < 1) continue;
         if ((o.x - cp.x) * dir[0] + (o.y - cp.y) * dir[1] + (o.z - cp.z) * dir[2] <= 0) continue;   // behind the camera
-        proj.set(o.id, { x: s.x, y: s.y, rr: (nodeRadius(o.d) * R3D * focal) / dist, dist });
+        proj.set(o.id, { x: s.x, y: s.y, rr: (nodeRadius(o.d) * R3D * sc * focal) / dist, dist });
       }
       return proj;
     }
@@ -727,6 +898,8 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       const ph = hitParticle(x, y);
       if (ph) return ph;
       if (running) project();
+      const more = st.focus?.targets?.more;
+      if (more) { const s = fg.graph2ScreenCoords(...more.at); if (Math.hypot(s.x - x, s.y - y) < 16) return { type: "more" }; }
       let best = null, bestD = Infinity;
       for (const [id, p] of proj) {
         const d = Math.hypot(p.x - x, p.y - y);
@@ -778,19 +951,36 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
           octx.stroke(); octx.setLineDash([]);
         }
       }
-      // labels, nearest first within the budget
+      // focus: partners folded into one "+N" marker
+      const more = st.focus?.targets?.more;
+      if (more) {
+        const s = fg.graph2ScreenCoords(...more.at);
+        octx.globalAlpha = 1;
+        octx.beginPath(); octx.arc(s.x, s.y, 13, 0, Math.PI * 2);
+        octx.fillStyle = pal.panel; octx.fill();
+        octx.setLineDash([3, 3]); octx.lineWidth = 1.5; octx.strokeStyle = pal.accent; octx.stroke(); octx.setLineDash([]);
+        octx.fillStyle = pal.text; octx.font = "600 10px system-ui, sans-serif"; octx.textAlign = "center"; octx.textBaseline = "middle";
+        octx.fillText(`+${fmtNum(more.count)}`, s.x, s.y);
+      }
+      // labels, nearest first within the budget; focused nodes get an address line
       octx.globalAlpha = 1;
-      octx.font = "11px system-ui, sans-serif"; octx.textAlign = "center"; octx.textBaseline = "top";
-      const occupied = [];
+      octx.textAlign = "center"; octx.textBaseline = "top";
+      const occupied = [], focused = !!st.focus;
       for (const id of labelOrder(30)) {
         const p = proj.get(id), n = g.byId.get(id);
         if (!p || !n) continue;
-        const text = shortLabel(n), w = octx.measureText(text).width;
+        const text = shortLabel(n), sub = focused ? addrLine(n) : "";
+        octx.font = focused && id === st.focus.id ? "600 12px system-ui, sans-serif" : "11px system-ui, sans-serif";
+        const w = Math.max(octx.measureText(text).width, sub ? octx.measureText(sub).width : 0), lh = sub ? 27 : 14;
         const bx = p.x - w / 2 - 2, by = p.y + p.rr + 5;
-        if (occupied.some((q) => bx < q[2] && bx + w + 4 > q[0] && by < q[3] && by + 14 > q[1])) continue;
-        occupied.push([bx, by, bx + w + 4, by + 14]);
+        if (occupied.some((q) => bx < q[2] && bx + w + 4 > q[0] && by < q[3] && by + lh > q[1])) continue;
+        occupied.push([bx, by, bx + w + 4, by + lh]);
         octx.lineWidth = 3; octx.strokeStyle = pal.bg; octx.strokeText(text, p.x, by);
         octx.fillStyle = f && !f.nodes.has(id) ? pal.faint : pal.text; octx.fillText(text, p.x, by);
+        if (sub) {
+          octx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+          octx.strokeText(sub, p.x, by + 13); octx.fillStyle = pal.muted; octx.fillText(sub, p.x, by + 13);
+        }
       }
       drawParticles(octx, (id) => { const p = proj.get(id); return p ? [p.x, p.y] : null; }, r.width, r.height);
     }
@@ -812,13 +1002,23 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       };
       idleT = setTimeout(idle, ms);
       cancelAnimationFrame(raf);
-      const loop = () => { frames++; paintOverlay(); if (running) raf = requestAnimationFrame(loop); };
+      const loop = () => {
+        frames++;
+        if (!motion.done) { motion.step(); applyMotion(); } else if (motion.displaced) applyMotion();
+        paintOverlay();
+        if (running) raf = requestAnimationFrame(loop);
+      };
       raf = requestAnimationFrame(loop);
     }
     for (const ev of ["pointerdown", "wheel", "keydown", "pointermove"]) box.addEventListener(ev, () => wake(ev === "pointermove" ? 600 : 1500), { passive: true, capture: true });
     fg.controls().addEventListener?.("change", () => wake());
 
-    const ro = new ResizeObserver(() => { const r = stage.getBoundingClientRect(); fg.width(r.width).height(r.height); wake(); });
+    let lastW = 0;
+    const ro = new ResizeObserver(() => {
+      const r = stage.getBoundingClientRect(); fg.width(r.width).height(r.height);
+      if (lastW && Math.abs(r.width - lastW) > 40 && st.focus?.targets) fitPoints([...st.focus.targets.pos.values()], 0, { pad: 25, side: true });
+      lastW = r.width; wake();
+    });
     ro.observe(stage);
     // If the GPU context goes away (driver reset, too many contexts), fall back to 2D; playback
     // doesn't depend on the renderer, so it carries on.
@@ -826,30 +1026,30 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     const onLost = (e) => { e.preventDefault(); contextLost(); };
     gl.addEventListener("webglcontextlost", onLost);
 
-    /** Frame these nodes: bounding sphere from our own positions, distance from the field of view. */
-    function fitTo(ids, ms = 600) {
-      const pos = st.pos[3], pts = ids.map((id) => pos.get(id)).filter(Boolean);
+    /** Frame these points: bounding sphere, distance from the field of view, keeping the current
+     *  viewing direction. `side` shifts the picture left to leave room for the details panel. */
+    function fitPoints(pts, ms = 600, { pad = 20, side = false } = {}) {
+      pts = pts.filter(Boolean);
       if (!pts.length) return;
-      const c = [0, 1, 2].map((k) => (Math.min(...pts.map((p) => p[k])) + Math.max(...pts.map((p) => p[k]))) / 2);
-      const rad = Math.max(30, ...pts.map((p) => Math.hypot(p[0] - c[0], p[1] - c[1], p[2] - c[2]))) + 20;
+      const c = [0, 1, 2].map((k) => (Math.min(...pts.map((p) => p[k] || 0)) + Math.max(...pts.map((p) => p[k] || 0))) / 2);
+      const rad = Math.max(30, ...pts.map((p) => Math.hypot(p[0] - c[0], p[1] - c[1], (p[2] || 0) - c[2]))) + pad;
       const cam = fg.camera(), r = stage.getBoundingClientRect();
-      const vHalf = (cam.fov * Math.PI) / 360, hHalf = Math.atan(Math.tan(vHalf) * (r.width / Math.max(1, r.height)));
+      let padR = side && !(panel.hidden || panel.classList.contains("collapsed")) ? 340 : 0;
+      if (r.width - padR < 260) padR = 0;
+      const vHalf = (cam.fov * Math.PI) / 360, hHalf = Math.atan(Math.tan(vHalf) * (Math.max(1, r.width - padR) / Math.max(1, r.height)));
       const dist = rad / Math.sin(Math.min(vHalf, hHalf)) * 1.05;
-      // Keep the current viewing direction; start from the front if the camera sits on the centre.
       const cp = cam.position;
       let d = [cp.x - c[0], cp.y - c[1], cp.z - c[2]];
       const len = Math.hypot(...d);
       d = len > 1 ? d.map((v) => v / len) : [0, 0, 1];
-      fg.cameraPosition({ x: c[0] + d[0] * dist, y: c[1] + d[1] * dist, z: c[2] + d[2] * dist }, { x: c[0], y: c[1], z: c[2] }, ms);
+      // Shift camera and target together along the screen's right axis: the picture moves left.
+      const m = cam.matrixWorld.elements, focal = r.height / 2 / Math.tan(vHalf);
+      const shift = (padR / 2) * dist / focal;
+      const look = c.map((v, k) => v + m[k] * shift);
+      fg.cameraPosition({ x: look[0] + d[0] * dist, y: look[1] + d[1] * dist, z: look[2] + d[2] * dist }, { x: look[0], y: look[1], z: look[2] }, ms);
       wake(ms + 900);
     }
-    function focus(id) {
-      if (!id) return;
-      if (!st.sel || st.sel.id !== id) select({ type: "node", id });
-      const g = st.graph;
-      if (st.sel?.type === "node") fitTo([id, ...(g.adj.get(id) || []).flatMap((e) => [e.a, e.b])]);
-      else { const e = g.edges.find((x) => x.id === id); if (e) fitTo([e.a, e.b]); }
-    }
+    let saved = null;
 
     data(); styles();
     // The library applies settings in a deferred digest (and sets its own initial camera there);
@@ -859,8 +1059,13 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     return {
       kind: "3d",
       update() { palette(); fg.backgroundColor(pal.bg); data(); styles(); },
-      fit(instant) { fitTo(objs.nodes.map((o) => o.id), instant ? 0 : 600); },
-      focus,
+      fit(instant) { fitPoints(objs.nodes.filter((o) => scaleOf(o.id) >= 0.05).map((o) => posOf(o.id)), instant ? 0 : focusMs(600)); },
+      /** Screen-facing axes (right, up) in world space: focus rings are laid out in this plane. */
+      basis() { const m = fg.camera().matrixWorld.elements; return [[m[0], m[1], m[2]], [m[4], m[5], m[6]]]; },
+      saveCamera() { const c = fg.camera().position, t = fg.controls().target; saved = { pos: { x: c.x, y: c.y, z: c.z }, look: { x: t.x, y: t.y, z: t.z } }; },
+      restoreCamera(ms) { if (saved) { fg.cameraPosition(saved.pos, saved.look, ms); wake(ms + 900); } saved = null; },
+      focusCamera(pts, ms) { fitPoints(pts, ms, { pad: 25, side: true }); },
+      animate(ms) { wake(ms + 600); },
       // A playback frame: if the camera is still, reuse the last projection (no WebGL render).
       frame() { if (!running) { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => paintOverlay(true)); } },
       resize() { const r = stage.getBoundingClientRect(); fg.width(r.width).height(r.height); wake(); },
@@ -968,6 +1173,8 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       s.unplacedPkts ? el("span", { title: "Packets with neither a MAC nor an IP endpoint to draw (e.g. some cooked or malformed frames). They're still in the packet table." }, `${plural(s.unplacedPkts, "packet")} without a drawable endpoint`) : null,
       st.protos.size ? el("span", null, `Protocols: ${[...st.protos].join(", ")} (${plural(s.considered, "packet")})`) : null,
       timeStatus(g),
+      st.focus ? el("span", { class: "tm", title: "Focus view: node sizes are enlarged by the same factor for readability, so relative sizes still reflect traffic. Positions are arranged around the focused node; the layout itself is unchanged." },
+        `Focus: ${short(g.byId.get(st.focus.id)?.label || "", 24)} · sizes ×${FOCUS_SCALE} for reading`) : null,
       el("span", { class: "legend" },
         el("span", null, el("i", { style: { background: "var(--text)" } }), "Device (MAC)"),
         el("span", null, el("i", { class: "ring", style: { borderStyle: "solid", borderColor: "var(--muted)" } }), "IP endpoint"),
@@ -1077,9 +1284,10 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       minibars(n.protos),
       el("div", { class: "actions" },
         el("button", { class: "btn small primary", onclick: () => onShowPackets(filterFor(s), labelFor(s)) }, "Show packets"),
-        el("button", { class: "btn small", onclick: () => renderer?.focus(n.id) }, "Focus"),
+        st.focus?.id === n.id ? null : el("button", { class: "btn small", onclick: () => focusOn(n.id) }, "Focus"),
         n.kind === "group" && n.members ? el("button", { class: "btn small", onclick: () => expand(n.id) }, `Show ${fmtNum(Math.min(st.base.stats.limits.expandStep, n.members))} more`) : null),
     ];
+    if (st.focus?.id === n.id && st.focus.nb) blocks.splice(1, 0, focusBlock(n));
     if (peers.length) {
       blocks.push(el("details", { open: true }, el("summary", null, `Talks with (${fmtNum(peers.length)})`),
         el("div", { class: "peers" }, peers.slice(0, 40).map((e) => {
@@ -1090,7 +1298,7 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     }
     if (n.kind === "device") {
       const d = st.summary.devices.find((x) => x.id === n.deviceId);
-      if (d) blocks.push(el("details", null, el("summary", null, "Device profile & evidence"), deviceProfile(d, { onPacket })));
+      if (d) blocks.push(el("details", { open: st.investigate === n.id }, el("summary", null, "Device profile & evidence"), deviceProfile(d, { onPacket })));
     }
     if (n.kind === "group") {
       const holder = el("div", { class: "muted" }, "Loading members…");
@@ -1106,6 +1314,22 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     }
     if (st.protos.size) blocks.push(el("div", { class: "prov" }, `Counts are for the selected protocols only (${[...st.protos].join(", ")}).`));
     fill(panelBody, blocks);
+  }
+  /** Focus controls: neighbourhood depth, hide the rest, folded partners, and what the picture means. */
+  function focusBlock(n) {
+    const F = st.focus, more = F.targets?.more;
+    const seg = el("div", { class: "seg", role: "group", "aria-label": "Neighbourhood depth" },
+      [1, 2].map((h) => el("button", { "aria-pressed": String(F.hops === h), onclick: () => setFocusOpt("hops", h) }, h === 1 ? "1 hop" : "2 hops")));
+    const src = st.time.mode === "window" && st.graph.range ? "packets in the current time window" : st.protos.size ? "the selected protocols in the whole capture" : "the whole capture";
+    return el("div", { class: "focusbox" },
+      el("div", { class: "row" }, seg,
+        el("label", { title: "Hide everything outside the neighbourhood instead of fading it" },
+          el("input", { type: "checkbox", checked: F.isolate, onchange: (e) => setFocusOpt("isolate", e.target.checked) }), " Hide others")),
+      el("div", { class: "prov" },
+        `${plural(F.nb.hop1.length, "direct partner")}${F.hops > 1 ? `, ${plural(F.nb.hop2.length, "second-hop node")}` : ""} from ${src}. `,
+        `Focused nodes are drawn ${FOCUS_SCALE}× larger and arranged around ${short(n.label, 24)} for reading; their sizes relative to each other still follow traffic. Esc or Reset view restores the layout.`),
+      more ? el("div", { class: "prov" }, `${plural(more.count, "partner")} with the least traffic share one “+${fmtNum(more.count)}” marker. `,
+        el("button", { class: "btn small", onclick: showAllPartners }, "Place all")) : null);
   }
   function minibars(protos) {
     const total = protos.reduce((s, [, k]) => s + k, 0) || 1;
@@ -1126,13 +1350,13 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
         { key: "scope", label: "Scope", render: (n) => n.scope },
         { key: "pkts", label: "Packets", num: true, render: (n) => fmtNum(n.pkts) },
         { key: "bytes", label: "Bytes", num: true, render: (n) => fmtBytes(n.bytes) },
-      ], g.nodes.filter((n) => g.visible.has(n.id)), { onRow: (n) => { openDialog(null); select({ type: "node", id: n.id }); renderer?.focus(n.id); }, initialSort: { key: "bytes", dir: -1 } }));
+      ], g.nodes.filter((n) => g.visible.has(n.id)), { onRow: (n) => { openDialog(null); select({ type: "node", id: n.id }); }, initialSort: { key: "bytes", dir: -1 } }));
     openDialog("Topology nodes", body);
   }
 
   return {
     load, show() { renderer?.resize(); }, highlightPacket,
-    selectNode(id) { if (st.graph?.byId.has(id)) { select({ type: "node", id }); renderer?.focus(id); } },
+    selectNode(id) { if (st.graph?.byId.has(id)) select({ type: "node", id }); },
     selectDevice(deviceId) { this.selectNode(`d${deviceId}`); },
     clear() { select(null, { silent: true }); },
     rebuild: () => (st.summary ? rebuild() : null),
@@ -1153,6 +1377,10 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     get timeMode() { return st.time.mode; },
     loseContext() { renderer?.loseContext?.(); },
     get rendererKind() { return renderer?.kind || null; },
+    // ---- Focus mode (read-only state, also used by browser checks)
+    get focusState() { const F = st.focus; return F ? { id: F.id, hops: F.hops, isolate: F.isolate, partners: F.nb?.hop1.length || 0, hop2: F.nb?.hop2.length || 0, folded: F.targets?.more?.count || 0, moving: !motion.done } : null; },
+    displayPos(id) { return posOf(id); },
+    layoutPos(id) { return st.pos[st.mode].get(id); },
   };
 }
 

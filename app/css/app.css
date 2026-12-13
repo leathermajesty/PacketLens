@@ -330,3 +330,9 @@ kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--border)
 .chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 4px 1px 9px; border-radius: 99px; background: var(--sel); font-size: 12px; max-width: 100%; }
 .chip button { border: 0; background: none; cursor: pointer; color: var(--muted); padding: 0 4px; border-radius: 99px; }
 .chip button:hover { color: var(--text); background: var(--panel-2); }
+
+/* Focus mode controls in the details panel */
+.focusbox { border: 1px solid var(--border); border-radius: 8px; padding: 8px; margin: 8px 0; }
+.focusbox .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.focusbox .seg { border: 1px solid var(--border); border-radius: 8px; }
+.focusbox label { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }

@@ -38,6 +38,7 @@ The toolbar has four workspaces and a Tools menu:
 |---|---|
 | **Topology** (default) | the communication graph in 3D (WebGL) or 2D. Nodes are MAC devices, IP endpoints, gateways (observed via DHCP or inferred) and groups; size = traffic, rings = protocol mix, edges coloured by main protocol. Click to inspect (traffic, peers, device profile with evidence), double-click to focus, search any IP/MAC/name (grouped ones too), filter by protocol and internal/external/multicast, expand groups, fit, full screen, keyboard-accessible node list. Limits are explicit: by default 150 local and 50 external endpoints drawn, the rest grouped and counted |
 | **Time Machine** (under the topology) | replay the capture as it was recorded: play/pause, speeds 0.5×–100×, step packet by packet, jump to the first observation of a new endpoint, go to a time, skip idle stretches (says how long), zoomable traffic histogram, drag to select a range. Each recorded packet travels from its source to its destination node in its protocol's colour; busy stretches become labelled `×N` aggregates with exact counts. Click a dot to open its packet(s). Show the whole capture, only what was active in a window, or nodes as they were first observed. Offline and visual only: nothing is sent anywhere |
+| **Focus** (click a node) | the node glides to the centre with its direct partners arranged around it (IP and name labels, links highlighted, the rest faded or hidden; 1 or 2 hops). Click another node to move to its neighbourhood, an edge for its traffic, double-click for its packets and profile; Esc or Reset view restores the exact layout. Works in 2D and 3D, during playback, and respects reduced motion |
 | **Split** | topology + packet table + details/hex. Selecting a node or edge adds a filter chip to the table (`node==…`) without touching your own filter; selecting a packet highlights its two ends and moves the paused playhead there |
 | **Packets** | a virtualised table that stays fast at millions of packets, a filter language (`dns`, `ip==192.0.2.0/24`, `tcp and port 443 and not syn`, `name~example.com`, `flow==12`, `node==d3`, ...), and packet details with a layer tree linked to the hex dump |
 | **Overview** | packets, bytes, time span, devices, addresses, conversations, flows; traffic over time; protocol distribution; top talkers; internal vs external and *how* "internal" was decided; capture file facts with SHA-256; capture quality |
@@ -55,8 +56,7 @@ decoded*, never guessed. Protocol names that come only from a port number are ma
 1 million packets (432 MB) analysed in 6.7 s, with about 130 MB of index memory.
 
 Playback stays at 60 fps on a 1-million-packet capture at 100× in 2D and 3D (built-in Chromium
-browser, M1); every packet is accounted for. Next up are Device Focus Mode, then findings and
-investigation. The plan is in [ROADMAP.md](ROADMAP.md) and the design in
+browser, M1); every packet is accounted for. Next up are findings and investigation. The plan is in [ROADMAP.md](ROADMAP.md) and the design in
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ### Tests
