@@ -72,7 +72,7 @@ What was checked, and how:
 | HTML injection | No `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval` or `new Function` in PacketLens code. The library's HTML tooltips are switched off. |
 | Malformed captures | The unit tests (random bytes, every byte truncation of every fixture packet) pass. A mutation run over the 6 test fixtures (720 cases: random byte flips, truncation, appended garbage) produced no unexpected exception, no hang and no impossible packet count. 43 of the cases were reported with *malformed* notes, as intended. |
 | Clearing data | Opening another file or closing the capture terminates the analysis worker and drops its state. The layout worker is terminated too. Only the settings and the 2D/3D choice persist, in `localStorage`. |
-| Dependency licences | 3d-force-graph is MIT, and its licence is in `app/vendor/`. **Open:** notices for the packages bundled inside it (three.js and the others) are not included yet; see `app/vendor/README.md`. |
+| Dependency licences | All 35 packages inside the vendored bundle identified (MIT, ISC, BSD-3-Clause) and their licence files copied verbatim, after an integrity check, into `THIRD_PARTY_NOTICES.txt`, deployed with the site. PacketLens itself is MIT. See `app/vendor/README.md`. |
 
 ## Live mode (`legacy/`)
 

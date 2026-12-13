@@ -52,6 +52,12 @@ in 6.0 s in the browser. Playback holds 60 fps at 100× in 2D and 3D. See docs/B
 
 The full list is in README.md and ROADMAP.md.
 
+## Licence
+
+PacketLens is released under the MIT License. The 3D view uses 3d-force-graph and its
+dependencies (MIT, ISC and BSD-3-Clause); their notices are in `THIRD_PARTY_NOTICES.txt`,
+which is also published with the site.
+
 ## Not in this release
 
 Findings and threat detection (Phase 4) and any AI features are planned separately and not

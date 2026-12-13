@@ -1,7 +1,8 @@
 # Contributing
 
-> The repository has no LICENSE yet. Until the owner picks one, please open an issue before
-> starting a larger contribution.
+> PacketLens is under the [MIT License](LICENSE). By contributing you agree that your
+> contribution is licensed under it too. Please open an issue before starting a larger
+> contribution.
 
 ## Ground rules
 

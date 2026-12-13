@@ -7,18 +7,27 @@ published releases.
 |---|---|---|---|---|---|
 | `3d-force-graph.min.js` | [3d-force-graph](https://github.com/vasturiano/3d-force-graph) | 1.80.3 | npm registry tarball, `dist/` | MIT (`3d-force-graph.LICENSE`) | `fd64043e151d161e2d88dcd6caeddabf55a314ee8b98f64f0db5d9d02596f634` |
 
-The bundle includes its dependencies: three.js (MIT), three-forcegraph, three-render-objects,
-kapsule, float-tooltip, d3-force-3d, d3-* (ISC), ngraph.* (BSD-3-Clause), polished (MIT),
-preact (MIT), tinycolor2 (MIT), accessor-fn, index-array-by, data-bind-mapper (MIT). All are
-permissive licences that allow redistribution **with their notices**.
+## Licences of the bundled code
 
-**Open item before a public release:** the minified bundle does *not* carry those notices (it has
-no copyright headers), and only `3d-force-graph.LICENSE` is in this folder. A
-`THIRD_PARTY_NOTICES.md` with the licence text and copyright line of each bundled package is
-still needed. The direct dependencies of 3d-force-graph 1.80.3 are `accessor-fn`, `kapsule`,
-`three`, `three-forcegraph` and `three-render-objects`; their own dependencies make up the rest
-of the list above. Collecting the texts means downloading those packages' licence files, which
-hasn't been done yet.
+The bundle is one file that contains 3d-force-graph and its whole runtime dependency tree:
+35 packages, 21 under MIT, 10 under ISC (d3) and 4 under BSD-3-Clause (ngraph). The minified
+file carries no copyright headers, so the notices are shipped next to it:
+
+- `app/THIRD_PARTY_NOTICES.txt` (deployed with the site; identical to the repository root's
+  `THIRD_PARTY_NOTICES.txt`) lists every package, version and declared licence, followed by
+  each package's licence file **copied verbatim** from the package published on the npm
+  registry. Each tarball was checked against the registry's integrity hash.
+- `3d-force-graph.LICENSE`, the upstream licence file, stays here unchanged.
+
+The build doesn't record which dependency versions went into it. The versions are
+reconstructed from the registry as the newest release of each range published no later than
+3d-force-graph 1.80.3 (27 November 2026). The three.js revision stamped in the bundle (187)
+matches the resolved `three@0.187.0`. The same file was verified as byte-identical to the
+published 1.80.3 `dist/3d-force-graph.min.js`.
+
+Regenerate with `node tools/third_party_notices.mjs` (network access to registry.npmjs.org)
+whenever the bundle is updated. `tests/js/notices.test.mjs` fails if the notices no longer
+match the vendored file or the copies differ.
 
 ## How PacketLens uses it (security notes)
 
@@ -33,4 +42,5 @@ hasn't been done yet.
   are in `css/app.css`.
 
 To update: download the new release tarball, check its licence and dependency list, replace the
-two files, update the table above (version and SHA-256), and re-run the browser checks.
+two files, update the table above (version and SHA-256), set the version in
+`tools/third_party_notices.mjs` and run it, then re-run the tests and the browser checks.

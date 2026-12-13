@@ -170,8 +170,8 @@ capture-visibility reports. Secrets are never shown in reports.
 - Local import of Zeek / Suricata / firewall logs, correlated by time and flow.
 - Reports (JSON, CSV, HTML, print) with file hash, engine version, settings and evidence references.
 - Guided labs on bundled synthetic captures.
-- Very large captures (IndexedDB-backed indexes) and a static-hosting deployment. **Needs the
-  owner's decision on a LICENSE first.**
+- Very large captures (IndexedDB-backed indexes) and a static-hosting deployment (MIT
+  licence and third-party notices are in place; see docs/RELEASE_CHECKLIST.md).
 
 Out of scope: active scanning, exploitation, sending captured traffic anywhere, and AI features.
 

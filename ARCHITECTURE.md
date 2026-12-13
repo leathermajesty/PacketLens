@@ -66,7 +66,7 @@ These parts need a real interface, root/BPF, or macOS. None of them is needed fo
 | L8 | No PCAPNG-specific handling (scapy reads it, but interface metadata is ignored) | No per-interface link types or timestamp resolution in the UI |
 | L9 | Detections log a sentence, not structured evidence (no packet numbers, confidence or limitations) | Not evidence-based; can't drive an investigation |
 | L10 | No capture hash or engine version | Reports wouldn't be forensically reproducible |
-| L11 | No LICENSE file | Needs the owner's decision before public deployment |
+| L11 | Licensing | Resolved: MIT (`LICENSE`); third-party notices in `THIRD_PARTY_NOTICES.txt`, also deployed in `app/` |
 
 Security notes: the old UI never uses `innerHTML` (good; packet text is set via
 `textContent`). The server binds to 127.0.0.1 and validates MACs in its URLs.
@@ -184,6 +184,7 @@ app/                       static site: deploy this folder as-is
     views.js               overview, conversations, device list/profile, capture details
     dom.js                 safe DOM helpers and formatting
   vendor/                  3d-force-graph.min.js (+ LICENSE, README with version and SHA-256)
+  LICENSE.txt, THIRD_PARTY_NOTICES.txt   licences published with the site
   samples/demo.pcap        synthetic sample capture (labelled as such in the UI)
 legacy/                    archived live-capture app (Python) and its tests
 tests/js/                  node --test suites for app/js/core

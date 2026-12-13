@@ -1,16 +1,18 @@
 # Release checklist: v1.0
 
-Status as of 13 December 2026. ✅ done · ⬜ open · ⛔ blocks the release.
+Status as of 14 December 2026. ✅ done · ⬜ open · ⛔ blocks the release.
 
-## Blockers (owner decisions)
+## Licensing
 
-- ⛔ **Choose a licence and add `LICENSE`.** Without one the code isn't open source, even if
-  the repository is public. This is the owner's decision; nothing has been chosen for you.
-- ⛔ **Third-party notices for the vendored bundle.** `app/vendor/3d-force-graph.min.js`
-  contains three.js and other MIT / ISC / BSD-3-Clause packages whose licences require their
-  notices. Only 3d-force-graph's licence is included. Add `app/vendor/THIRD_PARTY_NOTICES.md`
-  with each package's licence text and copyright line (needs those licence files to be
-  downloaded; see `app/vendor/README.md`).
+- ✅ `LICENSE`: MIT, © 2026 Atharv Swapnil Patange (owner's choice), also deployed as
+  `app/LICENSE.txt`
+- ✅ `THIRD_PARTY_NOTICES.txt`: all 35 packages inside the vendored bundle, with licence files
+  copied verbatim from the npm registry (integrity-checked); also deployed in `app/`; linked
+  from the landing screen. Regenerate with `node tools/third_party_notices.mjs`
+- ✅ `tests/js/notices.test.mjs` keeps the copies identical and tied to the vendored file's hash
+- ✅ No other third-party code or assets are committed. The legacy live mode *uses* scapy
+  (GPL-2.0-only), installed separately from `legacy/requirements.txt`; no scapy code is
+  distributed
 
 ## Code and tests
 

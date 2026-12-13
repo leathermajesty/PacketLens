@@ -3,8 +3,9 @@
 The analyzer (`app/`) is a static site: HTML, CSS and ES modules, with no build step and
 no server-side code. Deploying it means serving the `app/` directory over HTTPS.
 
-> **Before a public deployment:** the repository has no LICENSE file yet. The owner needs to
-> choose one (see ARCHITECTURE.md, L11) before publishing the site or accepting contributions.
+> **Licences travel with the site.** `app/` contains `LICENSE.txt` (PacketLens, MIT) and
+> `THIRD_PARTY_NOTICES.txt` (the libraries inside `vendor/3d-force-graph.min.js`). Deploy the
+> whole `app/` directory so both are published; the landing screen links to them.
 
 ## Requirements of the hosting
 

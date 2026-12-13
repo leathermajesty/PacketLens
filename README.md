@@ -148,11 +148,24 @@ app/            the browser analyzer, a static site
                 time index, playback (all DOM-free, tested under Node)
   js/ui/        packet table, topology (3D/2D), timeline, overview and dialogs
   vendor/       3d-force-graph (MIT), vendored; see app/vendor/README.md
+  LICENSE.txt, THIRD_PARTY_NOTICES.txt   licences, published with the site
 docs/           benchmarks, deployment, release checklist and notes, screenshots
 tools/          fixture generator, tcpdump cross-check, benchmarks
 tests/js/       node --test suites; tests/fixtures: synthetic captures
 samples/        synthetic demo capture (also copied to app/samples/)
 legacy/         archived live mode (Python)
 ```
+
+## Licence
+
+PacketLens is released under the [MIT License](LICENSE), © 2026 Atharv Swapnil Patange.
+
+Third-party code: the 3D view uses a vendored, unmodified build of
+[3d-force-graph](https://github.com/vasturiano/3d-force-graph) 1.80.3, which bundles three.js,
+d3 modules, ngraph modules and others under the MIT, ISC and BSD-3-Clause licences. Every
+package, its version and its full licence text are in
+[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt); a copy is deployed with the site
+(`app/THIRD_PARTY_NOTICES.txt`) and linked from its landing screen. The archived live mode in
+`legacy/` uses scapy (GPL-2.0-only), installed separately; no scapy code is included here.
 
 Only capture and scan networks you own or have permission to test.
