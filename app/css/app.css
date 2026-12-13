@@ -336,3 +336,12 @@ kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--border)
 .focusbox .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .focusbox .seg { border: 1px solid var(--border); border-radius: 8px; }
 .focusbox label { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
+.peers .peer { display: flex; align-items: center; gap: 4px; }
+.peers .peer > button:first-child { flex: 1; min-width: 0; }
+.peers .peer > .btn { flex: none; border: 1px solid var(--border); padding: 1px 7px; }
+.peers small { font-size: 11px; }
+/* Narrow graph (Split): details as a bottom sheet */
+.gv.narrow .gv-panel { top: auto; left: 10px; right: 10px; bottom: 10px; width: auto; height: 45%; max-height: 45%; }
+.gv.narrow .gv-panel.collapsed { height: auto; max-height: none; }
+/* the sheet covers the status line's place; its counts stay in the panel and the wide view */
+.gv.narrow:has(.gv-panel:not([hidden])) .gv-status { display: none; }

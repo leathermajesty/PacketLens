@@ -34,6 +34,7 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
   };
   let player = null;           // set by setPlayer(); provides particles + progress()
   const graphQ = latestOnly((body) => request("graph", body));
+  const nbQ = latestOnly((body) => request("neighbours", body));
 
   // ------------------------------------------------------------------ DOM
   const stage = el("div", { class: "gv-stage" });
@@ -61,11 +62,25 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     el("div", { class: "gv-top" }, el("div", { class: "gv-search" }, searchIn, results), modeSeg, popBtn, fitBtn, listBtn, fsBtn, resetBtn),
     pop, note, status, panel, tipEl);
   fill(root, view);
+  // Narrow (e.g. Split): the details panel becomes a bottom sheet so it doesn't cover the
+  // middle of the graph; focus framing leaves room for it either way (panelPad).
+  const isNarrow = () => view.clientWidth < 720;
+  new ResizeObserver(() => view.classList.toggle("narrow", isNarrow())).observe(view);
+  /** Room the details panel takes from the graph, in px: {r: right, b: bottom}. */
+  function panelPad() {
+    if (panel.hidden) return { r: 0, b: 0 };
+    view.classList.toggle("narrow", isNarrow());     // the stage may be measured before the observer runs
+    // The sheet grows to 45% of the height as its content loads; plan for that, so the framing
+    // doesn't shift when the partner list arrives.
+    if (isNarrow()) return { r: 0, b: (panel.classList.contains("collapsed") ? panel.offsetHeight : view.clientHeight * 0.45) + 10 };
+    return { r: panel.classList.contains("collapsed") ? 0 : 340, b: 0 };
+  }
 
   panelToggle.addEventListener("click", () => {
     const c = panel.classList.toggle("collapsed");
     panelToggle.textContent = c ? "+" : "–";
     panelToggle.setAttribute("aria-expanded", String(!c));
+    if (st.focus?.targets) renderer?.focusCamera([...st.focus.targets.pos.values()], focusMs(300));   // reclaim / give back the room
   });
   popBtn.addEventListener("click", () => { pop.hidden = !pop.hidden; popBtn.setAttribute("aria-expanded", String(!pop.hidden)); });
   fitBtn.addEventListener("click", () => renderer?.fit());
@@ -350,6 +365,18 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     renderer.animate(t);
     renderFocusBar();
     renderPanel();
+    loadFullNeighbourhood();
+  }
+  /** The complete neighbourhood from the worker (every partner, grouped ones included, same
+   *  protocol / time filters as the graph). The drawn rings stay within the graph's limits;
+   *  this is what the panel accounts for. */
+  async function loadFullNeighbourhood() {
+    const f = st.focus; if (!f) return;
+    const range = timeWindow();
+    const res = await nbQ({ node: f.id, limits: getLimits(), expanded: st.expanded, pinned: st.pinned, protos: st.protos.size ? [...st.protos] : undefined, range: range || undefined });
+    if (res === STALE || st.focus !== f || res.mapKey !== st.mapKey || res.node !== f.id) return;
+    f.full = res;
+    renderPanel();
   }
   /** Back to the layout and the camera from before focusing. */
   function leaveFocus({ ms = FOCUS_MS } = {}) {
@@ -367,7 +394,7 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
     const f = st.focus; if (!f || !st.graph) return;
     if (!st.graph.visible.has(f.id)) { st.sel = null; leaveFocus(); return; }
     const nb = neighbourhood(st.graph, f.id, { hops: f.hops });
-    if ([...nb.nodes].sort().join(",") === f.sig) { f.nb = nb; return; }
+    if ([...nb.nodes].sort().join(",") === f.sig) { f.nb = nb; loadFullNeighbourhood(); return; }
     const before = f.camR || 1;
     retarget({ ms: 400, camera: false });
     const r = f.targets.radius || 1;
@@ -387,6 +414,45 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
   function renderFocusBar() {
     resetBtn.hidden = !st.focus;
     if (st.graph) renderStatus();
+  }
+  /**
+   * Draw a node label without overlapping earlier ones (`occupied` rectangles). Outside focus it
+   * sits under the node, outlined. In focus it gets an address line and a translucent backing,
+   * and ring members put it on the side facing away from the centre (`away`), so neighbours on a
+   * ring don't collide; other spots are tried before a label is dropped.
+   */
+  const FONT = "11px system-ui, sans-serif", FONT_B = "600 12px system-ui, sans-serif", MONO = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+  function drawLabel(c, occupied, { x, y, r, text, sub = "", faint = false, bold = false, away = null, pill = false }) {
+    c.font = bold ? FONT_B : FONT;
+    const tw = c.measureText(text).width;
+    let sw = 0;
+    if (sub) { c.font = MONO; sw = c.measureText(sub).width; }
+    const w = Math.max(tw, sw) + (pill ? 8 : 4), h = sub ? 28 : 15;
+    const below = [x - w / 2, y + r + 4], above = [x - w / 2, y - r - 4 - h];
+    const right = [x + r + 6, y - h / 2], left = [x - r - 6 - w, y - h / 2];
+    let spots = [below, above, right, left];
+    if (away) {
+      const [dx, dy] = away;
+      const first = Math.abs(dx) > Math.abs(dy) * 1.2 ? (dx > 0 ? right : left) : dy < 0 ? above : below;
+      spots = [first, ...spots.filter((q) => q !== first)];
+    }
+    const free = (bx, by) => !occupied.some((o) => bx < o[2] && bx + w > o[0] && by < o[3] && by + h > o[1]);
+    const spot = (pill ? spots : [below]).find(([bx, by]) => free(bx, by));
+    if (!spot) return false;
+    const [bx, by] = spot;
+    occupied.push([bx, by, bx + w, by + h]);
+    const cx = bx + w / 2;
+    c.textAlign = "center"; c.textBaseline = "top";
+    if (pill) {
+      c.globalAlpha = 0.8; c.fillStyle = pal.bg;
+      c.beginPath(); if (c.roundRect) c.roundRect(bx, by, w, h, 4); else c.rect(bx, by, w, h); c.fill();
+      c.globalAlpha = 1;
+    }
+    c.font = bold ? FONT_B : FONT;
+    if (!pill) { c.lineWidth = 3; c.strokeStyle = pal.bg; c.strokeText(text, cx, by + 1); }
+    c.fillStyle = faint ? pal.faint : pal.text; c.fillText(text, cx, by + 1);
+    if (sub) { c.font = MONO; c.fillStyle = pal.muted; c.fillText(sub, cx, by + 14); }
+    return true;
   }
   /** One line of address under a focused node's name (IP if the name isn't one). */
   function addrLine(n) {
@@ -595,27 +661,33 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       const occupied = [];
       const budget = Math.round(Math.min(400, 12 * cam.k * cam.k + 8));
       const focused = !!st.focus;
-      for (const id of labelOrder(budget)) {
-        const n = g.byId.get(id), p = posOf(id);
-        if (!n || !p || !g.visible.has(id) || scaleOf(id) < 0.05) continue;
-        const [x, y] = toScreen(p[0], p[1]);
-        const r = nodeRadius(n) * zs * scaleOf(id);
-        const text = shortLabel(n), sub = focused ? addrLine(n) : "";
-        ctx.font = focused && id === st.focus.id ? "600 12px system-ui, sans-serif" : "11px system-ui, sans-serif";
-        const w = Math.max(ctx.measureText(text).width, sub ? ctx.measureText(sub).width : 0), lh = sub ? 27 : 14;
-        const bx = x - w / 2 - 2, by = y + r + 3;
-        if (bx > W || by > H || bx + w < 0 || by < -14) continue;
-        if (occupied.some((o) => bx < o[2] && bx + w + 4 > o[0] && by < o[3] && by + lh > o[1])) continue;
-        occupied.push([bx, by, bx + w + 4, by + lh]);
-        ctx.lineWidth = 3; ctx.strokeStyle = pal.bg; ctx.strokeText(text, x, by);
-        ctx.fillStyle = f && !f.nodes.has(id) ? pal.faint : pal.text;
-        ctx.fillText(text, x, by);
-        if (sub) {
-          ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-          ctx.strokeText(sub, x, by + 13); ctx.fillStyle = pal.muted; ctx.fillText(sub, x, by + 13);
+      const ids = labelOrder(budget);
+      const scr = (id) => { const p = posOf(id); return p ? toScreen(p[0], p[1]) : null; };
+      const c0 = focused ? scr(st.focus.id) : null;
+      if (focused) {
+        // The focused node's label first (it must always show), then the other labels keep off
+        // the focused nodes themselves.
+        const n = g.byId.get(st.focus.id);
+        if (c0 && n) drawLabel(ctx, occupied, { x: c0[0], y: c0[1], r: nodeRadius(n) * zs * scaleOf(n.id), text: shortLabel(n), sub: addrLine(n), bold: true, pill: true });
+        for (const id of ids) {
+          const q = scr(id), m = g.byId.get(id); if (!q || !m || scaleOf(id) < 0.05) continue;
+          const r = nodeRadius(m) * zs * scaleOf(id);
+          occupied.push([q[0] - r, q[1] - r, q[0] + r, q[1] + r]);
         }
       }
-      ctx.font = "11px system-ui, sans-serif";
+      for (const id of ids) {
+        if (focused && id === st.focus.id) continue;
+        const n = g.byId.get(id), q = scr(id);
+        if (!n || !q || !g.visible.has(id) || scaleOf(id) < 0.05) continue;
+        const [x, y] = q;
+        const r = nodeRadius(n) * zs * scaleOf(id);
+        if (x < -60 || y < -30 || x > W + 60 || y > H + 30) continue;
+        drawLabel(ctx, occupied, {
+          x, y, r, text: shortLabel(n), sub: focused ? addrLine(n) : "", faint: !!(f && !f.nodes.has(id)),
+          bold: focused && id === st.focus.id, pill: focused, away: c0 && id !== st.focus.id ? [x - c0[0], y - c0[1]] : null,
+        });
+      }
+      ctx.font = FONT;
     }
 
     function drawNode2D(c, n, x, y, r, strong) {
@@ -757,11 +829,15 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       const b = bounds(pts); if (!b) return null;
       const r = stage.getBoundingClientRect();
       W = r.width || W; H = r.height || H;
-      let padR = panel.hidden || panel.classList.contains("collapsed") ? 0 : 340;
-      if (W - padR - margin < 200) padR = 0;          // narrow (Split): the panel overlaps anyway
+      let { r: padR, b: padB } = panelPad();
+      const padT = 44;                                   // the search / mode toolbar overlays the top
+      if (W - padR < 220) padR = 0;
+      if (H - padB - padT < 160) padB = 0;
       const w = Math.max(40, b[2] - b[0]), h = Math.max(40, b[3] - b[1]);
-      const k = Math.max(0.05, Math.min(maxK, Math.min((W - padR - Math.min(margin, W / 3)) / w, (H - Math.min(margin, H / 3) - 30) / h)));
-      return { k, x: (b[0] + b[2]) / 2 + padR / 2 / k, y: (b[1] + b[3]) / 2 + 10 / k };
+      const mx = Math.min(margin, (W - padR) / 3), my = Math.min(margin, (H - padB - padT) / 3);
+      const padS = padB ? 0 : 50;                        // the status line (+ a label), unless the sheet covers it
+      const k = Math.max(0.05, Math.min(maxK, Math.min((W - padR - mx) / w, (H - padB - padT - padS - my) / h)));
+      return { k, x: (b[0] + b[2]) / 2 + padR / 2 / k, y: (b[1] + b[3]) / 2 + (padB + padS - padT) / 2 / k };
     }
     function camTo(c, ms) {
       if (!c) return;
@@ -966,21 +1042,21 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       octx.globalAlpha = 1;
       octx.textAlign = "center"; octx.textBaseline = "top";
       const occupied = [], focused = !!st.focus;
-      for (const id of labelOrder(30)) {
+      const ids = labelOrder(30);
+      const c0 = focused ? proj.get(st.focus.id) : null;
+      if (focused) {
+        const n = g.byId.get(st.focus.id);
+        if (c0 && n) drawLabel(octx, occupied, { x: c0.x, y: c0.y, r: c0.rr + 1, text: shortLabel(n), sub: addrLine(n), bold: true, pill: true });
+        for (const id of ids) { const p = proj.get(id); if (p) occupied.push([p.x - p.rr, p.y - p.rr, p.x + p.rr, p.y + p.rr]); }
+      }
+      for (const id of ids) {
+        if (focused && id === st.focus.id) continue;
         const p = proj.get(id), n = g.byId.get(id);
         if (!p || !n) continue;
-        const text = shortLabel(n), sub = focused ? addrLine(n) : "";
-        octx.font = focused && id === st.focus.id ? "600 12px system-ui, sans-serif" : "11px system-ui, sans-serif";
-        const w = Math.max(octx.measureText(text).width, sub ? octx.measureText(sub).width : 0), lh = sub ? 27 : 14;
-        const bx = p.x - w / 2 - 2, by = p.y + p.rr + 5;
-        if (occupied.some((q) => bx < q[2] && bx + w + 4 > q[0] && by < q[3] && by + lh > q[1])) continue;
-        occupied.push([bx, by, bx + w + 4, by + lh]);
-        octx.lineWidth = 3; octx.strokeStyle = pal.bg; octx.strokeText(text, p.x, by);
-        octx.fillStyle = f && !f.nodes.has(id) ? pal.faint : pal.text; octx.fillText(text, p.x, by);
-        if (sub) {
-          octx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-          octx.strokeText(sub, p.x, by + 13); octx.fillStyle = pal.muted; octx.fillText(sub, p.x, by + 13);
-        }
+        drawLabel(octx, occupied, {
+          x: p.x, y: p.y, r: p.rr + 1, text: shortLabel(n), sub: focused ? addrLine(n) : "", faint: !!(f && !f.nodes.has(id)),
+          bold: focused && id === st.focus.id, pill: focused, away: c0 && id !== st.focus.id ? [p.x - c0.x, p.y - c0.y] : null,
+        });
       }
       drawParticles(octx, (id) => { const p = proj.get(id); return p ? [p.x, p.y] : null; }, r.width, r.height);
     }
@@ -1034,18 +1110,23 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       const c = [0, 1, 2].map((k) => (Math.min(...pts.map((p) => p[k] || 0)) + Math.max(...pts.map((p) => p[k] || 0))) / 2);
       const rad = Math.max(30, ...pts.map((p) => Math.hypot(p[0] - c[0], p[1] - c[1], (p[2] || 0) - c[2]))) + pad;
       const cam = fg.camera(), r = stage.getBoundingClientRect();
-      let padR = side && !(panel.hidden || panel.classList.contains("collapsed")) ? 340 : 0;
+      let { r: padR, b: padB } = side ? panelPad() : { r: 0, b: 0 };
       if (r.width - padR < 260) padR = 0;
-      const vHalf = (cam.fov * Math.PI) / 360, hHalf = Math.atan(Math.tan(vHalf) * (Math.max(1, r.width - padR) / Math.max(1, r.height)));
+      if (r.height - padB < 180) padB = 0;
+      const vHalf0 = (cam.fov * Math.PI) / 360;
+      const vHalf = Math.atan(Math.tan(vHalf0) * (Math.max(1, r.height - padB) / Math.max(1, r.height)));
+      const hHalf = Math.atan(Math.tan(vHalf0) * (Math.max(1, r.width - padR) / Math.max(1, r.height)));
       const dist = rad / Math.sin(Math.min(vHalf, hHalf)) * 1.05;
       const cp = cam.position;
       let d = [cp.x - c[0], cp.y - c[1], cp.z - c[2]];
       const len = Math.hypot(...d);
       d = len > 1 ? d.map((v) => v / len) : [0, 0, 1];
       // Shift camera and target together along the screen's right axis: the picture moves left.
-      const m = cam.matrixWorld.elements, focal = r.height / 2 / Math.tan(vHalf);
-      const shift = (padR / 2) * dist / focal;
-      const look = c.map((v, k) => v + m[k] * shift);
+      const m = cam.matrixWorld.elements, focal = r.height / 2 / Math.tan(vHalf0);
+      const shiftR = (padR / 2) * dist / focal, shiftDown = (padB / 2) * dist / focal;
+      // right axis = matrix column 0, up axis = column 1: move the target right / down so the
+      // picture sits left of / above the panel.
+      const look = c.map((v, k) => v + m[k] * shiftR - m[4 + k] * shiftDown);
       fg.cameraPosition({ x: look[0] + d[0] * dist, y: look[1] + d[1] * dist, z: look[2] + d[2] * dist }, { x: look[0], y: look[1], z: look[2] }, ms);
       wake(ms + 900);
     }
@@ -1101,21 +1182,35 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
       const x = a[0] + (b[0] - a[0]) * u, y = a[1] + (b[1] - a[1]) * u;
       if (x < -20 || y < -20 || x > W + 20 || y > H + 20) continue;
       const agg = p.count > 1;
+      const faded = !!(f && !(f.nodes.has(p.s) && f.nodes.has(p.d)));
+      if (faded && f.isolate) continue;
       const r = agg ? 3.2 + Math.min(5, Math.log2(p.count)) : 2.7;
-      c.globalAlpha = f && !(f.nodes.has(p.s) && f.nodes.has(p.d)) ? 0.18 : 0.95;
+      c.globalAlpha = faded ? 0.18 : 0.95;
       c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2);
       c.fillStyle = protoCol(p.proto === "Other" ? "" : p.proto); c.fill();
-      if (agg) { c.lineWidth = 1.2; c.strokeStyle = pal.text; c.stroke(); aggs.push({ x, y, r, p }); }
+      if (agg) { c.lineWidth = 1.2; c.strokeStyle = pal.text; c.stroke(); if (!faded) aggs.push({ x, y, r, p }); }
       particleHits.push({ x, y, r, p });
     }
-    // Aggregates say so: "×N" next to the largest ones (a few, to stay readable).
+    // Aggregates say so: "×N" beside the largest. At high speed there can be hundreds, so: one
+    // label per edge and direction (its largest), none for faded ones, no overlaps, at most 10.
+    // Every aggregate is still outlined, and hovering or clicking any of them gives its count.
     c.globalAlpha = 1;
     c.font = "600 10px system-ui, sans-serif"; c.textAlign = "left"; c.textBaseline = "middle";
     aggs.sort((m, n) => n.p.count - m.p.count);
-    for (const a of aggs.slice(0, 16)) {
-      const t = `×${fmtNum(a.p.count)}`;
-      c.lineWidth = 3; c.strokeStyle = pal.bg; c.strokeText(t, a.x + a.r + 3, a.y);
-      c.fillStyle = pal.text; c.fillText(t, a.x + a.r + 3, a.y);
+    const seenKey = new Set(), taken = [];
+    let shown = 0;
+    for (const a of aggs) {
+      if (shown >= 10) break;
+      const key = `${a.p.s}>${a.p.d}>${a.p.proto}`;
+      if (seenKey.has(key)) continue;
+      seenKey.add(key);
+      const t = `×${compact(a.p.count)}`, w = c.measureText(t).width + 6, bx = a.x + a.r + 2, by = a.y - 7;
+      if (taken.some((o) => bx < o[2] && bx + w > o[0] && by < o[3] && by + 14 > o[1])) continue;
+      taken.push([bx, by, bx + w, by + 14]);
+      c.globalAlpha = 0.8; c.fillStyle = pal.bg;
+      c.beginPath(); if (c.roundRect) c.roundRect(bx, by, w, 14, 3); else c.rect(bx, by, w, 14); c.fill();
+      c.globalAlpha = 1; c.fillStyle = pal.text; c.fillText(t, bx + 3, a.y);
+      shown++;
     }
   }
   function hitParticle(x, y) {
@@ -1287,8 +1382,10 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
         st.focus?.id === n.id ? null : el("button", { class: "btn small", onclick: () => focusOn(n.id) }, "Focus"),
         n.kind === "group" && n.members ? el("button", { class: "btn small", onclick: () => expand(n.id) }, `Show ${fmtNum(Math.min(st.base.stats.limits.expandStep, n.members))} more`) : null),
     ];
-    if (st.focus?.id === n.id && st.focus.nb) blocks.splice(1, 0, focusBlock(n));
-    if (peers.length) {
+    const focused = st.focus?.id === n.id && st.focus.nb;
+    if (focused) blocks.splice(1, 0, focusBlock(n));
+    if (focused && st.focus.full) blocks.push(partnersBlock(st.focus.full));
+    else if (peers.length) {
       blocks.push(el("details", { open: true }, el("summary", null, `Talks with (${fmtNum(peers.length)})`),
         el("div", { class: "peers" }, peers.slice(0, 40).map((e) => {
           const other = g.byId.get(e.a === n.id ? e.b : e.a);
@@ -1326,10 +1423,47 @@ export function createGraphView(root, { request, onSelect, onShowPackets, onPack
         el("label", { title: "Hide everything outside the neighbourhood instead of fading it" },
           el("input", { type: "checkbox", checked: F.isolate, onchange: (e) => setFocusOpt("isolate", e.target.checked) }), " Hide others")),
       el("div", { class: "prov" },
-        `${plural(F.nb.hop1.length, "direct partner")}${F.hops > 1 ? `, ${plural(F.nb.hop2.length, "second-hop node")}` : ""} from ${src}. `,
+        F.full ? `${partnersSummary(F.full)}, from ${src}. ` : `${plural(F.nb.hop1.length, "drawn partner")} from ${src}. `,
+        F.hops > 1 ? `${plural(F.nb.hop2.length, "second-hop node")} drawn. ` : "",
         `Focused nodes are drawn ${FOCUS_SCALE}× larger and arranged around ${short(n.label, 24)} for reading; their sizes relative to each other still follow traffic. Esc or Reset view restores the layout.`),
       more ? el("div", { class: "prov" }, `${plural(more.count, "partner")} with the least traffic share one “+${fmtNum(more.count)}” marker. `,
         el("button", { class: "btn small", onclick: showAllPartners }, "Place all")) : null);
+  }
+  /** Every partner of the focused node, and why some aren't drawn on their own. */
+  function partnersFrom(full) {
+    const g = st.graph, prog = st.time.mode === "progressive";
+    const why = (u) => {
+      const shown = g.visible.has(u.node);
+      if (u.grouped) return shown ? `in “${g.byId.get(u.node)?.label || u.node}”` : `in a group hidden by Show filters`;
+      if (!shown) return prog ? "not yet observed at the playhead" : "hidden by Show filters";
+      return "";
+    };
+    return full.units.map((u) => ({ ...u, why: why(u) }));
+  }
+  function partnersSummary(full) {
+    const list = partnersFrom(full);
+    const hidden = list.filter((u) => !u.grouped && u.why).length;
+    const groups = Object.entries(full.groups).map(([gid, k]) => `${fmtNum(k)} in “${st.graph.byId.get(gid)?.label || gid}”`).join(", ");
+    const parts = [`${plural(full.partners, "partner")} in total`];
+    if (full.drawn - hidden) parts.push(`${fmtNum(full.drawn - hidden)} drawn individually`);
+    if (full.grouped) parts.push(`${fmtNum(full.grouped)} inside groups (${groups}), shown through the group node`);
+    if (hidden) parts.push(`${fmtNum(hidden)} hidden`);
+    return parts.join(" · ");
+  }
+  function partnersBlock(full) {
+    const list = partnersFrom(full);
+    const pin = (unit) => { st.pinned = [...new Set([...st.pinned, unit])]; rebuild(); };
+    const room = st.pinned.length < (st.base?.stats.limits.maxPinned ?? 100);
+    return el("details", { open: true }, el("summary", null, `All partners (${fmtNum(full.partners)})`),
+      el("div", { class: "peers" }, list.map((u) => el("div", { class: "peer" },
+        el("button", {
+          title: u.why ? `${u.sub || u.label}: ${u.why}` : u.sub || u.label,
+          onclick: () => (!u.grouped && st.graph.visible.has(u.node) ? select({ type: "node", id: u.node }) : null),
+        }, el("span", null, u.label, u.why ? el("small", { class: "muted" }, ` · ${u.why}`) : null), el("span", null, `${fmtBytes(u.bytes)} · ${plural(u.pkts, "pkt")}`)),
+        u.grouped && room ? el("button", { class: "btn small", title: "Draw this partner individually (existing nodes stay where they are)", onclick: () => pin(u.unit) }, "Draw") : null))),
+      full.units.length < full.partners ? el("div", { class: "prov" }, `Showing the ${fmtNum(full.units.length)} partners with the most traffic. Use Show packets for all.`) : null,
+      full.unplacedPkts ? el("div", { class: "prov" }, `${plural(full.unplacedPkts, "packet")} whose other end has no drawable endpoint.`) : null,
+      full.within ? el("div", { class: "prov" }, `${plural(full.within, "packet")} between members of this same node.`) : null);
   }
   function minibars(protos) {
     const total = protos.reduce((s, [, k]) => s + k, 0) || 1;
@@ -1391,6 +1525,8 @@ function shortLabel(n) {
   const s = n.kind === "group" ? `${n.label} (${fmtNum(n.members)})` : n.label;
   return short(s, 28);
 }
+/** 1234 -> "1.2k": short counts for busy labels (tooltips keep the exact number). */
+function compact(n) { return n < 1000 ? String(n) : n < 1e6 ? `${(n / 1000).toFixed(n < 1e4 ? 1 : 0)}k` : `${(n / 1e6).toFixed(1)}M`; }
 function short(s, k) { s = String(s); return s.length > k ? `${s.slice(0, k - 1)}…` : s; }
 
 function hasWebGL() {

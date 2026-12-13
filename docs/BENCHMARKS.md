@@ -118,6 +118,12 @@ seek (packets processed) median 0.5 ms, max 37 ms (n = 44); histogram zoom media
 max 17.7 ms (n = 10); 100× batch median 45 ms, max 177 ms (n = 5). Switching to *Active in
 window* rebuilt the window graph in 42–120 ms.
 
+### Release review re-check (aggregate labels)
+
+After the `×N` labels were limited to one per edge and direction, at most 10, without overlaps:
+170,000-packet capture, 2D, 100×, 2.5 s sample in the built-in Chromium browser (M1):
+**60.8 fps, worst frame 19 ms**, 1,500 particles in flight.
+
 ## Device Focus Mode
 
 Built-in browser pane (Chromium), Apple M1, visible window, frame intervals counted with

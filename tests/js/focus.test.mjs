@@ -192,3 +192,49 @@ test("motion: reduced motion (0 ms) is instant; many rapid selections never over
   m.go(null, { ms: 600 }); now += 600; m.step();
   for (const id of base.keys()) assert.equal(m.get(id), base.get(id));
 });
+
+// ---------------------------------------------------------------- complete neighbourhood (worker)
+import { neighbourhoodOf, srcNode, dstNode } from "../../app/js/core/graph.js";
+
+test("complete neighbourhood: grouped partners listed, every packet accounted, drawn part = drawn edges", async () => {
+  const { makeCapture } = await import("../../tools/bench_graph.mjs");
+  const { an: big } = await analyzeBlob(new Blob(makeCapture(6000, 60)));
+  const m = graphMapping(big, { limits: { maxLocal: 10, maxExternal: 5 } });
+  const g = viewGraph(buildGraph(big, { mapping: m }));
+  let sawGrouped = 0;
+  for (const n of g.nodes) {
+    const nb = neighbourhoodOf(big, m, n.id, { limit: Infinity });
+    assert.equal(nb.packets, n.pkts, `${n.id}: same packets as the graph node`);
+    const listed = nb.units.reduce((s, u) => s + u.pkts, 0);
+    assert.equal(listed + nb.within + nb.unplacedPkts, nb.packets, `${n.id}: every packet once`);
+    assert.equal(nb.partners, nb.drawn + nb.grouped);
+    assert.equal(Object.values(nb.groups).reduce((a, b) => a + b, 0), nb.grouped);
+    // The individually drawn partners are exactly the drawn neighbours that aren't groups.
+    const drawnNodes = new Set(nb.units.filter((u) => !u.grouped).map((u) => u.node));
+    const fromEdges = new Set(neighbourhood(g, n.id).hop1.map((p) => p.id).filter((id) => !id.startsWith("g:")));
+    drawnNodes.delete(n.id);
+    assert.deepEqual(drawnNodes, fromEdges, n.id);
+    for (const u of nb.units) if (u.grouped) assert.ok(u.node.startsWith("g:"));
+    if (nb.grouped) sawGrouped++;
+  }
+  assert.ok(sawGrouped > 3, "limits really hid partners inside groups, and they were still counted");
+});
+
+test("complete neighbourhood: brute-force count, protocol and time filters", async () => {
+  const ti = new TimeIndex(an);
+  const m = graphMapping(an);
+  for (const opts of [{}, { protos: ["DNS"] }, { range: [0, ti.end / 2], timeIndex: ti }]) {
+    for (const id of m.ids) {
+      const k = m.index.get(id);
+      const nb = neighbourhoodOf(an, m, id, opts);
+      let expect = 0;
+      for (let i = 0; i < an.n; i++) {
+        if (srcNode(an, m, i) !== k && dstNode(an, m, i) !== k) continue;
+        if (opts.protos && an.strings.list[an.cols.proto[i]] !== "DNS") continue;
+        if (opts.range) { const t = an.relTime(i); if (!(t >= opts.range[0] && t <= opts.range[1])) continue; }
+        expect++;
+      }
+      assert.equal(nb.packets, expect, `${id} ${JSON.stringify(opts.protos || opts.range || "all")}`);
+    }
+  }
+});

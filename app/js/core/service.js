@@ -4,7 +4,7 @@
 
 import { analyzeBlob, filterIndices, packetRows, packetDetail } from "./pipeline.js";
 import { FilterError, compileFilter } from "./filter.js";
-import { graphMapping, buildGraph, searchGraph, groupMembers, srcNode, dstNode } from "./graph.js";
+import { graphMapping, buildGraph, searchGraph, groupMembers, srcNode, dstNode, neighbourhoodOf } from "./graph.js";
 import { TimeIndex, EVENT, playbackBatch, batchTransfer } from "./timeline.js";
 
 export function createService(post) {
@@ -116,6 +116,13 @@ export function createService(post) {
         case "search": {
           if (!state?.an.graphMap) return reply(msg.id, "search", { results: [] });
           reply(msg.id, "search", { results: searchGraph(state.an, state.an.graphMap, msg.q, 30) });
+          break;
+        }
+        case "neighbours": {      // a node's complete filtered neighbourhood, grouped partners included
+          if (!state) return reply(msg.id, "error", { message: "No capture loaded" });
+          const m = mappingFor(msg.limits, msg.expanded, msg.pinned);
+          const nb = neighbourhoodOf(state.an, m, msg.node, { protos: msg.protos, range: msg.range, timeIndex: state.ti, limit: 300 });
+          reply(msg.id, "neighbours", { ...nb, mapKey: state.mapKey });
           break;
         }
         case "groupMembers": {

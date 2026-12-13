@@ -143,12 +143,16 @@ tests (`tests/js/focus.test.mjs`). Numbers: [docs/BENCHMARKS.md](docs/BENCHMARKS
 | Playback: position kept, particles follow the arranged nodes, table chip (`node==`) synced, typed filter untouched; in *Active in window* mode the neighbourhood follows the playhead | ✅ |
 | Focus enlargement labelled (status line and panel: same factor for all, relative sizes still follow traffic) | ✅ |
 | Opening another capture or switching 2D/3D: focus cleared / re-applied without animation | ✅ |
+| Release review: the panel lists the **complete** filtered neighbourhood from the analysis, not only drawn edges. Partners inside groups are named with their group, partners hidden by Show filters or not yet seen at the playhead are marked, and every packet is accounted for (partners + within the node + no endpoint). “Draw” pins a grouped partner as its own node. Rendering limits are unchanged | ✅ tests compare against drawn edges and a brute-force count |
+| Release review: in narrow Split the details panel becomes a bottom sheet and the camera frames the neighbourhood above it (and below the toolbar); focus labels have a backing, face away from the centre and avoid each other and the nodes; at high speed `×N` labels are one per edge and direction, never overlap, at most 10 | ✅ checked in the browser |
 
 **Known limitations (Phase 3B):**
 - Second-hop nodes sit on a band near their first-hop partner; when several crowd together,
   some labels are dropped by collision avoidance (hover shows them).
-- In the narrow Split graph the details panel covers part of the neighbourhood; collapse it
-  with “–”.
+- In a very short Split graph (under about 340 px of height) the bottom sheet leaves little
+  room; collapse it with “–” and the neighbourhood is refitted.
+- The complete partner list is capped at the 300 largest partners (the total and the rest
+  are still counted).
 - While focused, nodes can't be dragged (positions are arranged, not the layout).
 - Leaving *Hide others* in 3D costs one frame of about 65 ms (the library rebuilds visibility).
 

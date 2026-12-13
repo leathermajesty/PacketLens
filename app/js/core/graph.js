@@ -263,3 +263,81 @@ export function groupMembers(an, m, groupId, limit = 200) {
   list.sort((a, b) => b.bytes - a.bytes);
   return list.slice(0, limit);
 }
+
+/**
+ * The complete communication neighbourhood of one node, from the packets themselves rather than
+ * from the drawn edges: every unit (device, IP endpoint, group MAC) on the other side of the
+ * node's packets, after the same protocol / time filters as the graph. Units the limits put in
+ * a group are listed individually and marked with their group, so nothing is lost to grouping.
+ * opts: { protos, expr, range, timeIndex, limit (units listed, default 300) }
+ * @returns {{node, packets, bytes, within, unplacedPkts, partners, drawn, grouped, groups,
+ *            units: {unit, label, sub, node, grouped, pkts, bytes}[]}}
+ *   partners = drawn + grouped (units); within = packets between two units of this same node
+ *   (e.g. two members of a group); unplacedPkts = the other end couldn't be attributed.
+ */
+export function neighbourhoodOf(an, m, nodeId, opts = {}) {
+  const k = m.index.get(nodeId);
+  const empty = { node: nodeId, packets: 0, bytes: 0, within: 0, unplacedPkts: 0, partners: 0, drawn: 0, grouped: 0, groups: {}, units: [] };
+  if (k === undefined) return empty;
+  const c = an.cols, strings = an.strings.list;
+  // Unit codes: devices 0..D-1, hosts D..D+H-1, group MACs after that.
+  const D = an.devices.length, H = an.hosts.length;
+  const hostCode = new Int32Array(H);
+  for (let h = 0; h < H; h++) {
+    const u = m.hostUnit[h];
+    hostCode[h] = u === "src-device" ? -2 : u[0] === "d" ? Number(u.slice(1)) : D + Number(u.slice(1));
+  }
+  const srcCode = (i) => { const h = c.srcH[i]; if (h >= 0 && hostCode[h] !== -2) return hostCode[h]; return c.srcD[i] >= 0 ? c.srcD[i] : -1; };
+  const dstCode = (i) => {
+    const h = c.dstH[i]; if (h >= 0 && hostCode[h] !== -2) return hostCode[h];
+    const d = c.dstD[i]; if (d >= 0) return d; if (d <= -2) return D + H + (-2 - d); return -1;
+  };
+  let test = null;
+  if (opts.expr && opts.expr.trim()) test = compileFilter(opts.expr, an).test;
+  let protoSet = null;
+  if (Array.isArray(opts.protos) && opts.protos.length) {
+    const want = new Set(opts.protos.map((p) => String(p).toLowerCase()));
+    protoSet = new Uint8Array(strings.length);
+    strings.forEach((s, j) => { if (want.has(s.toLowerCase())) protoSet[j] = 1; });
+  }
+  const [t0, t1] = Array.isArray(opts.range) ? opts.range.map(Number) : [-Infinity, Infinity];
+  const ranged = Number.isFinite(t0) || Number.isFinite(t1);
+  const ti = opts.timeIndex || null;
+  let pA = 0, pB = an.n;
+  if (ranged && ti) [pA, pB] = ti.range(t0, t1);
+
+  const per = new Map();     // unit code -> [pkts, bytes]
+  let packets = 0, bytes = 0, within = 0, unplacedPkts = 0;
+  for (let q = pA; q < pB; q++) {
+    const i = ranged && ti ? ti.order[q] : q;
+    const s = srcNode(an, m, i), d = dstNode(an, m, i);
+    if (s !== k && d !== k) continue;
+    if (ranged) { const t = an.relTime(i); if (!(t >= t0 && t <= t1)) continue; }
+    if (protoSet && !protoSet[c.proto[i]]) continue;
+    if (test && !test(i)) continue;
+    const len = c.len[i];
+    packets++; bytes += len;
+    if (s === k && d === k) { within++; continue; }
+    const other = s === k ? dstCode(i) : srcCode(i);
+    if (other < 0) { unplacedPkts++; continue; }
+    const e = per.get(other);
+    if (e) { e[0]++; e[1] += len; } else per.set(other, [1, len]);
+  }
+  const keyOf = (u) => (u < D ? `d${u}` : u < D + H ? m.hostUnit[u - D] : `m${u - D - H}`);
+  const nodeOfUnit = (u) => m.ids[u < D ? m.devNode[u] : u < D + H ? m.hostNode[u - D] : m.gmacNode[u - D - H]];
+  let drawn = 0, grouped = 0;
+  const groups = {};
+  const all = [];
+  for (const [u, [p, b]] of per) {
+    const node = nodeOfUnit(u);
+    const isGroup = !!GROUPS[node];
+    if (isGroup) { grouped++; groups[node] = (groups[node] || 0) + 1; } else drawn++;
+    all.push({ u, node, grouped: isGroup, pkts: p, bytes: b });
+  }
+  all.sort((x, y) => y.bytes - x.bytes || x.u - y.u);
+  const units = all.slice(0, opts.limit ?? 300).map((x) => {
+    const key = keyOf(x.u), info = describe(an, m, key);
+    return { unit: key, label: info.label, sub: info.ips?.[0] && info.ips[0] !== info.label ? info.ips[0] : info.sub !== info.label ? info.sub : "", node: x.node, grouped: x.grouped, pkts: x.pkts, bytes: x.bytes };
+  });
+  return { node: nodeId, packets, bytes, within, unplacedPkts, partners: per.size, drawn, grouped, groups, units };
+}

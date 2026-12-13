@@ -334,6 +334,14 @@ there is never more than one transition. In 3D the library's engine is only aske
 object positions (`cooldownTicks(0)` stops it before any simulation tick); sizes are mesh
 scales. Cameras are saved on entering focus and restored on leaving.
 
+The drawn graph is limited, so the panel doesn't take its partner list from drawn edges. The
+worker query `neighbours` (`neighbourhoodOf()` in `core/graph.js`) scans the packets of the
+focused node under the same protocol and time filters and counts every partner *unit*
+(device, host or group MAC), with the node it is drawn as, which may be a group. Its totals are
+exact: partners + packets within the node + packets with no endpoint = the node's packets. The
+rings still use the drawn edges, so rendering limits are unchanged. In a narrow graph
+(< 720 px) the panel is a bottom sheet and the camera fit leaves room for it.
+
 ### Performance risks and mitigations
 | Risk | Mitigation (measured in docs/BENCHMARKS.md) |
 |---|---|
