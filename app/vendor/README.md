@@ -10,8 +10,15 @@ published releases.
 The bundle includes its dependencies: three.js (MIT), three-forcegraph, three-render-objects,
 kapsule, float-tooltip, d3-force-3d, d3-* (ISC), ngraph.* (BSD-3-Clause), polished (MIT),
 preact (MIT), tinycolor2 (MIT), accessor-fn, index-array-by, data-bind-mapper (MIT). All are
-permissive licences that allow redistribution with their notices; the bundle keeps the licence
-headers its authors included.
+permissive licences that allow redistribution **with their notices**.
+
+**Open item before a public release:** the minified bundle does *not* carry those notices (it has
+no copyright headers), and only `3d-force-graph.LICENSE` is in this folder. A
+`THIRD_PARTY_NOTICES.md` with the licence text and copyright line of each bundled package is
+still needed. The direct dependencies of 3d-force-graph 1.80.3 are `accessor-fn`, `kapsule`,
+`three`, `three-forcegraph` and `three-render-objects`; their own dependencies make up the rest
+of the list above. Collecting the texts means downloading those packages' licence files, which
+hasn't been done yet.
 
 ## How PacketLens uses it (security notes)
 

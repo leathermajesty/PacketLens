@@ -59,6 +59,21 @@ Packet contents are attacker-controlled. The engine is written on that assumptio
   which the browser console reports; the rules it needs are in `app.css`). Decoded strings reach
   the graph only as canvas text or `textContent`; the library's HTML tooltips are disabled.
 
+## Release review (December 2026, before v1.0)
+
+What was checked, and how:
+
+| Check | Result |
+|---|---|
+| Network use in `app/js` | One `fetch`, for the bundled synthetic sample (`samples/demo.pcap`, same origin, only when that button is pressed). No `XMLHttpRequest`, `WebSocket`, `sendBeacon`, `EventSource` or remote imports. |
+| Network use in the browser | During a session that opened the sample, a 170k-packet and a 1M-packet capture, used 2D, 3D, playback and focus mode: 264 requests, all `GET`s of the site's own files. Nothing was sent anywhere. |
+| Remote URLs | None in `index.html`, `css/` or `js/`. The vendored bundle contains only documentation links in comments and error messages (no requests to them). |
+| Content-Security-Policy | `default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'`, with no `unsafe-inline` or `unsafe-eval`. |
+| HTML injection | No `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval` or `new Function` in PacketLens code. The library's HTML tooltips are switched off. |
+| Malformed captures | The unit tests (random bytes, every byte truncation of every fixture packet) pass. A mutation run over the 6 test fixtures (720 cases: random byte flips, truncation, appended garbage) produced no unexpected exception, no hang and no impossible packet count. 43 of the cases were reported with *malformed* notes, as intended. |
+| Clearing data | Opening another file or closing the capture terminates the analysis worker and drops its state. The layout worker is terminated too. Only the settings and the 2D/3D choice persist, in `localStorage`. |
+| Dependency licences | 3d-force-graph is MIT, and its licence is in `app/vendor/`. **Open:** notices for the packages bundled inside it (three.js and the others) are not included yet; see `app/vendor/README.md`. |
+
 ## Live mode (`legacy/`)
 
 The live dashboard captures on your own interface, listens on 127.0.0.1 only, and actively

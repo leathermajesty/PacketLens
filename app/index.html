@@ -47,7 +47,8 @@
     <section class="view" id="view-welcome">
       <div class="welcome">
         <h1>What happened on this network?</h1>
-        <p class="tag">Wireshark shows you the packets. PacketLens helps you understand the story behind them.</p>
+        <p class="tag">PacketLens turns a packet capture into a picture you can explore: who talked to whom,
+          how the conversation unfolded over time, and everything one device did, all inside your browser.</p>
         <div class="dropzone" id="dropzone">
           <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true" class="faint">
             <path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>
@@ -56,9 +57,10 @@
           <p>or</p>
           <div>
             <button class="btn primary" id="choose-btn">Choose a capture file</button>
-            <button class="btn" id="sample-btn" title="A small synthetic capture made for PacketLens (documentation addresses, no real data)">Open the synthetic sample</button>
+            <button class="btn" id="sample-btn" title="A small synthetic capture made for PacketLens (documentation addresses, no real data)">Try the interactive sample</button>
           </div>
-          <p class="faint">Supports PCAP (µs / ns, both byte orders) and PCAPNG. Ethernet, Linux cooked, loopback and raw IP links.</p>
+          <p class="faint">PCAP (µs / ns, both byte orders) and PCAPNG · Ethernet, Linux cooked, loopback and raw IP links.<br>
+            Up to 3 million packets by default (about 130 MB of memory per million; adjustable in Settings).</p>
         </div>
         <div class="privacy-note">
           <strong>Your capture never leaves this computer.</strong>
@@ -68,6 +70,17 @@
             <li>The original file is only read, never modified. Its SHA-256 is shown so you can prove that later.</li>
           </ul>
         </div>
+        <ul class="features" aria-label="What you can do">
+          <li><strong>Topology</strong><span>Devices and hosts as a 2D or 3D map, grouped when there are many.</span></li>
+          <li><strong>Time Machine</strong><span>Replay the capture: traffic moves along the links as it happened.</span></li>
+          <li><strong>Device focus</strong><span>Double-click a device to see everyone it talked to, with exact counts.</span></li>
+        </ul>
+        <p class="welcome-links">
+          <a href="https://github.com/leathermajesty/PacketLens" target="_blank" rel="noopener noreferrer">Source on GitHub</a> ·
+          <a href="https://github.com/leathermajesty/PacketLens#readme" target="_blank" rel="noopener noreferrer">Documentation</a> ·
+          <a href="https://github.com/leathermajesty/PacketLens/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">Privacy &amp; security</a>
+          <span class="faint">(links open GitHub; the page itself never contacts it)</span>
+        </p>
       </div>
     </section>
     <section class="view" id="view-progress" hidden>
