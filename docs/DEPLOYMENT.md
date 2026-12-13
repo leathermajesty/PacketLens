@@ -23,7 +23,7 @@ python3 -m http.server 8090 --bind 127.0.0.1 --directory app
 ## GitHub Pages
 
 1. Repository → Settings → Pages → Source: *GitHub Actions*.
-2. Add `.github/workflows/pages.yml` (not in the repository yet; adding it is the owner's call):
+2. The workflow is in the repository: `.github/workflows/pages.yml`:
 
 ```yaml
 name: Deploy analyzer to GitHub Pages
